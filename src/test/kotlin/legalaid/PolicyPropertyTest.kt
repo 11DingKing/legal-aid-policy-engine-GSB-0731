@@ -91,6 +91,13 @@ class PolicyPropertyTest {
     fun certSets(): Arbitrary<Set<CertType>> =
         Arbitraries.of(CertType::class.java).set().ofMaxSize(2)
 
+    @Provide
+    fun disabilityKindsNonNull(): Arbitrary<DisabilityKind> = Arbitraries.of(DisabilityKind::class.java)
+
+    @Provide
+    fun localNoticeKinds(): Arbitrary<Set<DisabilityKind>> =
+        Arbitraries.of(DisabilityKind::class.java).set().ofMaxSize(4)
+
     private fun localPack(threshold: Long, certs: Set<CertType>): PolicyPack = PolicyPack(
         packId = "LOC-RIVER-PROP",
         level = Level.LOCAL,
@@ -163,5 +170,75 @@ class PolicyPropertyTest {
         // exactly one pack per applicable scope is selected even where intervals overlap
         val selectedLocals = out.packSelection.filter { it.selected && it.level == Level.LOCAL }
         assertTrue(selectedLocals.size <= 1, "overlapping local packs must collapse to one winner")
+    }
+
+    private val transitionPacks =
+        listOf(SeedData.NATIONAL, SeedData.LOCAL_RIVER_2026_01, SeedData.LOCAL_RIVER_2026_02)
+
+    @Property(tries = 300)
+    fun `2026-08-31 and 2026-09-01 threshold transition and certificate path`(
+        @ForAll("incomes") income: Long,
+        @ForAll holdsCert: Boolean,
+    ) {
+        val certs = if (holdsCert) setOf(CertType.LOW_INCOME_A) else emptySet()
+        val facts = ApplicantFacts("APP-T", "RIVER_CITY", CaseType.CIVIL, DisabilityKind.MOBILITY, true, income, certs)
+
+        val before = engine.decide(facts, LocalDate.of(2026, 8, 31), transitionPacks)
+        val after = engine.decide(facts, LocalDate.of(2026, 9, 1), transitionPacks)
+
+        // 2026-08-31 is governed by LOC-RIVER-2026-01 (threshold 280000, no certificate rule)
+        assertEquals(income <= 280_000, before.eligible,
+            "income=$income decided under the wrong pack on 2026-08-31")
+        // 2026-09-01 is governed by LOC-RIVER-2026-02 (threshold 320000 + LOW_INCOME_A path)
+        assertEquals(holdsCert || income <= 320_000, after.eligible,
+            "income=$income cert=$holdsCert decided under the wrong pack on 2026-09-01")
+        // round-2 can only broaden round-1, never narrow it
+        if (before.eligible) {
+            assertTrue(after.eligible, "round-2 pack narrowed the 2026-08-31 outcome for income=$income")
+            // without a certificate the decisive path is unchanged, so the reason stays stable;
+            // with LOW_INCOME_A the certificate path legitimately becomes decisive on 2026-09-01
+            if (!holdsCert) {
+                assertEquals(before.reasonCode, after.reasonCode,
+                    "reason code must stay stable across the pack transition for income=$income")
+            }
+        }
+        // each side of the boundary resolves to the pack effective on that date
+        assertEquals("LOC-RIVER-2026-01",
+            before.packSelection.first { it.selected && it.level == Level.LOCAL }.packId)
+        assertEquals("LOC-RIVER-2026-02",
+            after.packSelection.first { it.selected && it.level == Level.LOCAL }.packId)
+    }
+
+    @Property(tries = 300)
+    fun `a local criminal-notice clause never narrows national coverage and only broadens it`(
+        @ForAll("disabilityKindsNonNull") kind: DisabilityKind,
+        @ForAll("localNoticeKinds") localKinds: Set<DisabilityKind>,
+    ) {
+        // narrow clause effective on the same date as the national pack, active local scope
+        val clause = SeedData.LOCAL_NARROW_NOTICE.copy(
+            packId = "LOC-RIVER-PROP-NARROW",
+            rules = listOf(
+                RuleSpec(
+                    "LOC-PROP-NOTICE", 1, RuleKind.CRIMINAL_NOTICE_COVERAGE,
+                    disabilityKinds = localKinds, reasonEligible = "CRIMINAL_NOTICE_COVERED",
+                ),
+            ),
+        )
+        val facts = ApplicantFacts("APP-N", "RIVER_CITY", CaseType.CRIMINAL_NOTICE, kind, true, 900_000, emptySet())
+        val date = LocalDate.of(2026, 2, 1)
+        val out = engine.decide(facts, date, listOf(SeedData.NATIONAL, clause))
+
+        val nationalCovers = kind in SeedData.NATIONAL.rules
+            .first { it.kind == RuleKind.CRIMINAL_NOTICE_COVERAGE }.disabilityKinds
+        if (nationalCovers) {
+            assertTrue(out.eligible, "local clause $localKinds narrowed national coverage of $kind")
+            assertEquals("CRIMINAL_NOTICE_COVERED", out.reasonCode)
+            assertEquals("NAT-2026-01", out.decisivePackId,
+                "decisive pack must remain the national one even under higher local precedence games")
+        } else {
+            // local may broaden: coverage exactly when the clause adds a kind national lacks
+            assertEquals(kind in localKinds, out.eligible,
+                "local clause $localKinds produced unexpected outcome for $kind")
+        }
     }
 }

@@ -118,6 +118,12 @@ object PolicyPackValidator {
             val kind = parseEnum<RuleKind>("$prefix.kind", r.kind, errors)
             val kinds = r.disabilityKinds.mapNotNull { parseEnum<DisabilityKind>("$prefix.disabilityKinds", it, errors) }.toSet()
             val certs = r.certificates.mapNotNull { parseEnum<CertType>("$prefix.certificates", it, errors) }.toSet()
+            if (r.disabilityKinds.size != r.disabilityKinds.distinct().size) {
+                errors += FieldError("$prefix.disabilityKinds", "DUPLICATE", "duplicate disabilityKind entries in rule '${r.ruleId}'")
+            }
+            if (r.certificates.size != r.certificates.distinct().size) {
+                errors += FieldError("$prefix.certificates", "DUPLICATE", "duplicate certificate entries in rule '${r.ruleId}'")
+            }
             if (r.reasonEligible.isBlank()) {
                 errors += FieldError("$prefix.reasonEligible", "BLANK", "reasonEligible must not be blank")
             }

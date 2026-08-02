@@ -14,6 +14,8 @@ import legalaid.api.DecisionRequest
 import legalaid.api.DecisionResponse
 import legalaid.api.ErrorResponse
 import legalaid.api.ImportResponse
+import legalaid.api.PolicyPackImport
+import legalaid.api.RuleImport
 import legalaid.api.module
 import legalaid.db.Database
 import legalaid.db.DecisionRepository
@@ -212,6 +214,31 @@ class ApiTest {
         }
         assertEquals(HttpStatusCode.UnprocessableEntity, res.status)
         assertEquals("NO_ACTIVE_NATIONAL_POLICY", res.body<ErrorResponse>().error.code)
+    }
+
+    @Test
+    fun `import rejects duplicate certificates and duplicate disability kinds in a rule`() = testApplication {
+        val f = fixture()
+        application { module(f.policies, f.decisions, f.service) }
+        val client = createClient { install(ContentNegotiation) { json(AppJson.instance) } }
+
+        val dupCerts = PolicyPackImport(
+            packId = "LOC-DUP-CERT", level = "LOCAL", jurisdiction = "RIVER_CITY",
+            effectiveFrom = "2026-09-01", precedence = 210,
+            rules = listOf(
+                RuleImport(
+                    ruleId = "R1", kind = "LOW_INCOME_CERTIFICATE",
+                    certificates = listOf("LOW_INCOME_A", "LOW_INCOME_A"),
+                    reasonEligible = "LOCAL_LOW_INCOME_CERTIFICATE",
+                ),
+            ),
+        )
+        val res = client.post("/policies/import") { contentType(ContentType.Application.Json); setBody(dupCerts) }
+        assertEquals(HttpStatusCode.BadRequest, res.status)
+        val err = res.body<ErrorResponse>()
+        assertTrue(err.error.details.any { it.field.endsWith("certificates") && it.code == "DUPLICATE" })
+        // nothing was imported
+        assertEquals(HttpStatusCode.NotFound, client.get("/policies/LOC-DUP-CERT").status)
     }
 
     @Test

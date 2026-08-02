@@ -177,6 +177,71 @@ class DecisionEngineTest {
     }
 
     @Test
+    fun `local clause effective the same day as national rule cannot narrow vision notice coverage`() {
+        // 2026-02-01: the narrow pack IS the selected local pack (threshold packs start 2026-03-01)
+        val packs = listOf(SeedData.NATIONAL, SeedData.LOCAL_NARROW_NOTICE)
+        val date = LocalDate.of(2026, 2, 1)
+        val out = engine.decide(
+            facts("APP-N1", CaseType.CRIMINAL_NOTICE, DisabilityKind.VISION, true, 600_000),
+            date, packs,
+        )
+        assertTrue(out.eligible)
+        assertEquals("CRIMINAL_NOTICE_COVERED", out.reasonCode)
+        assertEquals("NAT-CRIMINAL-NOTICE", out.decisiveRuleId)
+        assertEquals("NAT-2026-01", out.decisivePackId)
+        // the narrow pack was active and selected for the local scope...
+        assertTrue(out.packSelection.first { it.packId == "LOC-RIVER-NARROW-2026-01" }.selected)
+        // ...yet its narrowing clause is traced as not applied
+        val narrowStep = out.trace.first { it.ruleId == "LOC-NARROW-CRIMINAL-NOTICE" }
+        assertEquals(StepOutcome.SKIPPED, narrowStep.outcome)
+        assertTrue(narrowStep.message.contains("cannot narrow"))
+    }
+
+    @Test
+    fun `hearing notice coverage is unaffected by the narrow clause too`() {
+        val packs = listOf(SeedData.NATIONAL, SeedData.LOCAL_NARROW_NOTICE)
+        val out = engine.decide(
+            facts("APP-N2", CaseType.CRIMINAL_NOTICE, DisabilityKind.HEARING, true, 600_000),
+            LocalDate.of(2026, 2, 1), packs,
+        )
+        assertTrue(out.eligible)
+        assertEquals("NAT-2026-01", out.decisivePackId)
+    }
+
+    @Test
+    fun `local notice clause may broaden to kinds the national rule does not cover`() {
+        val broad = SeedData.LOCAL_NARROW_NOTICE.copy(
+            packId = "LOC-RIVER-BROAD-2026-01",
+            rules = listOf(
+                RuleSpec(
+                    "LOC-BROAD-CRIMINAL-NOTICE", 1, RuleKind.CRIMINAL_NOTICE_COVERAGE,
+                    disabilityKinds = setOf(DisabilityKind.MOBILITY),
+                    reasonEligible = "LOCAL_CRIMINAL_NOTICE_COVERED",
+                ),
+            ),
+        )
+        val out = engine.decide(
+            facts(caseType = CaseType.CRIMINAL_NOTICE, disabilityKind = DisabilityKind.MOBILITY, fixedIncome = true, income = 9_999_999),
+            LocalDate.of(2026, 2, 1),
+            listOf(SeedData.NATIONAL, broad),
+        )
+        assertTrue(out.eligible)
+        assertEquals("LOCAL_CRIMINAL_NOTICE_COVERED", out.reasonCode)
+        assertEquals("LOC-RIVER-BROAD-2026-01", out.decisivePackId)
+    }
+
+    @Test
+    fun `narrow clause loses local scope to higher precedence threshold pack from 2026-03-01`() {
+        val packs = listOf(SeedData.NATIONAL, SeedData.LOCAL_RIVER_2026_01, SeedData.LOCAL_NARROW_NOTICE)
+        val out = engine.decide(facts(income = 250_000), LocalDate.of(2026, 6, 1), packs)
+        assertTrue(out.eligible)
+        assertEquals("LOC-RIVER-2026-01", out.decisivePackId)
+        val narrowRow = out.packSelection.first { it.packId == "LOC-RIVER-NARROW-2026-01" }
+        assertFalse(narrowRow.selected)
+        assertTrue(narrowRow.note.contains("higher-precedence"))
+    }
+
+    @Test
     fun `trace cites rule version and precedence for every step`() {
         val out = engine.decide(
             facts(caseType = CaseType.CIVIL, disabilityKind = DisabilityKind.MOBILITY, fixedIncome = true, income = 300_000),

@@ -94,9 +94,38 @@ object SeedData {
         ),
     )
 
+    /**
+     * Adversarial fixture (round 2): a local clause effective on the SAME date as the
+     * national pack that attempts to NARROW notified criminal-defense coverage by
+     * re-declaring it without VISION. Its precedence (150) keeps it below the local
+     * threshold packs, so it is the active local pack only in 2026-01/02 — where tests
+     * prove that even as the selected local pack it cannot revoke a national grant.
+     */
+    val LOCAL_NARROW_NOTICE = PolicyPack(
+        packId = "LOC-RIVER-NARROW-2026-01",
+        level = Level.LOCAL,
+        jurisdiction = "RIVER_CITY",
+        effectiveFrom = "2026-01-01",
+        effectiveTo = null,
+        precedence = 150,
+        rules = listOf(
+            RuleSpec(
+                ruleId = "LOC-NARROW-CRIMINAL-NOTICE",
+                ruleVersion = 1,
+                kind = RuleKind.CRIMINAL_NOTICE_COVERAGE,
+                // deliberately excludes VISION: an attempt to narrow national coverage
+                disabilityKinds = setOf(DisabilityKind.HEARING, DisabilityKind.SPEECH),
+                reasonEligible = "CRIMINAL_NOTICE_COVERED",
+            ),
+        ),
+    )
+
     /** Baseline packs seeded automatically when the database is empty (corpus round 1). */
     val BASELINE = listOf(NATIONAL, LOCAL_RIVER_2026_01)
 
     /** Round-2 pack, imported later via the API or the `seed --all` command. */
     val ROUND_TWO = listOf(LOCAL_RIVER_2026_02)
+
+    /** Everything the service demonstrates when seeded from scratch. */
+    val ALL = BASELINE + ROUND_TWO + LOCAL_NARROW_NOTICE
 }

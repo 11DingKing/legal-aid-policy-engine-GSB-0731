@@ -42,14 +42,14 @@ fun main(args: Array<String>) {
 
     when (command) {
         "seed" -> {
-            import(SeedData.BASELINE + SeedData.ROUND_TWO)
+            import(SeedData.ALL)
             println("Seed complete. ${policies.list().size} packs present in $dbPath")
             db.close()
         }
         "serve" -> {
             if (policies.isEmpty()) {
-                println("Empty database: seeding baseline packs ${SeedData.BASELINE.map { it.packId }}")
-                import(SeedData.BASELINE)
+                println("Empty database: seeding packs ${SeedData.ALL.map { it.packId }}")
+                import(SeedData.ALL)
             }
             println("Legal aid policy engine listening on http://localhost:$port (db=$dbPath)")
             embeddedServer(Netty, port = port, host = "0.0.0.0") {

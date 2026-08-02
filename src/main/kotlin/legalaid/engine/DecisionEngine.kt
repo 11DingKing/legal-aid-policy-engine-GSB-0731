@@ -134,6 +134,33 @@ class DecisionEngine(private val contentHashOf: (PolicyPack) -> String) {
             )
         }
 
+        // ---- Local broadening: extended criminal-notice coverage -------------
+        // A local CRIMINAL_NOTICE_COVERAGE rule may only ADD covered disability kinds.
+        // It can never remove a kind the national rule covers: when the national rule
+        // already granted coverage this point is unreachable, and the local rule is
+        // traced as SKIPPED by skipRemaining with an explicit "cannot narrow" message.
+        val localNotice = local?.rules?.firstOrNull { it.kind == RuleKind.CRIMINAL_NOTICE_COVERAGE }
+        if (local != null && localNotice != null) {
+            val covered = facts.caseType == CaseType.CRIMINAL_NOTICE &&
+                facts.disabilityKind != null &&
+                facts.disabilityKind in localNotice.disabilityKinds
+            if (covered) {
+                step(
+                    localNotice, local, listOf("caseType", "disabilityKind"), StepOutcome.ELIGIBLE,
+                    "Local pack ${local.packId} extends notified criminal-defense coverage to " +
+                        "${localNotice.disabilityKinds}: eligible (local broadening).",
+                )
+                skipRemaining(national, local, trace, ::step)
+                return outcome(true, localNotice.reasonEligible, localNotice, local, null, trace, selection)
+            }
+            step(
+                localNotice, local, listOf("caseType", "disabilityKind"), StepOutcome.NOT_MATCHED,
+                "Local notice coverage requires disabilityKind in ${localNotice.disabilityKinds}; " +
+                    "actual caseType=${facts.caseType}, disabilityKind=${facts.disabilityKind}. " +
+                    "Note: a local clause can only broaden, never narrow, national coverage.",
+            )
+        }
+
         // ---- Local broadening: certificate ----------------------------------
         val certificate = local?.rules?.firstOrNull { it.kind == RuleKind.LOW_INCOME_CERTIFICATE }
         if (local != null && certificate != null) {
@@ -232,8 +259,13 @@ class DecisionEngine(private val contentHashOf: (PolicyPack) -> String) {
         }
         local?.rules?.forEach { rule ->
             if (skipCertificate && rule.kind == RuleKind.LOW_INCOME_CERTIFICATE) return@forEach
-            step(rule, local, emptyList(), StepOutcome.SKIPPED,
-                "Eligibility already established; local rules may broaden but never narrow an existing grant.")
+            val message = if (rule.kind == RuleKind.CRIMINAL_NOTICE_COVERAGE) {
+                "Local criminal-notice clause cannot narrow the coverage already granted by the " +
+                    "national rule; not applied."
+            } else {
+                "Eligibility already established; local rules may broaden but never narrow an existing grant."
+            }
+            step(rule, local, emptyList(), StepOutcome.SKIPPED, message)
         }
     }
 

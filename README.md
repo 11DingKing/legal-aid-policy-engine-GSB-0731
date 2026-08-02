@@ -4,7 +4,7 @@ Versioned legal-aid eligibility decision service. It imports national and local 
 packs, accepts applicant facts, and returns — for a requested decision date — an
 eligibility result with a stable reason code, the rules that fired, and a human-readable
 trace. Every decision is persisted as an immutable snapshot bound to the exact policy
-versions used, so staff can later explain *why* a past decision was made even after
+versions used, so staff can later explain _why_ a past decision was made even after
 policies have been updated.
 
 Business fixtures (stable IDs, effective dates, precedence, reason codes, review cases)
@@ -23,9 +23,11 @@ Requirements: JDK 17+. No Docker.
 
 Environment variables `LEGAL_AID_DB` and `PORT` are honoured as well. The database is a
 single SQLite file (`legalaid.db` by default), WAL mode. On an empty database the server
-auto-seeds the corpus baseline packs `NAT-2026-01` and `LOC-RIVER-2026-01`; the round-2
-pack `LOC-RIVER-2026-02` is imported later through the API (or `seed`), mirroring how the
-corpus introduces it.
+seeds all corpus packs (`NAT-2026-01`, `LOC-RIVER-2026-01`, `LOC-RIVER-2026-02`) plus the
+adversarial fixture `LOC-RIVER-NARROW-2026-01` (a local clause effective the same day as
+the national pack that attempts to drop VISION from notified criminal-defense coverage —
+retained to prove the never-narrow guarantee). `LOC-RIVER-2026-02` can equally be imported
+later through the API, mirroring how the corpus introduces it in round 2.
 
 ## Schema
 
@@ -33,17 +35,17 @@ corpus introduces it.
 tracked in `schema_migrations`):
 
 - `policy_packs(pack_id PK, level, jurisdiction, effective_from, effective_to, precedence,
-  supersedes, content_json, content_hash, imported_at)` — packs are **immutable**:
+supersedes, content_json, content_hash, imported_at)` — packs are **immutable**:
   re-importing identical content is a no-op, diverging content for an existing `pack_id`
   is rejected with `409 POLICY_CONFLICT`.
 - `decisions(decision_id PK, applicant_id, decision_date, facts_json, facts_hash,
-  policy_pack_ids, policy_set_hash, eligible, reason_code, decisive_rule_id,
-  decisive_pack_id, snapshot_json, created_at, UNIQUE(facts_hash, decision_date,
-  policy_set_hash))` — one row per unique (facts, date, policy set). The unique key makes
+policy_pack_ids, policy_set_hash, eligible, reason_code, decisive_rule_id,
+decisive_pack_id, snapshot_json, created_at, UNIQUE(facts_hash, decision_date,
+policy_set_hash))` — one row per unique (facts, date, policy set). The unique key makes
   replays idempotent and collapses concurrent identical requests to a single snapshot.
 
 `policy_set_hash` = SHA-256 over the `packId:contentHash` pairs of the packs selected for
-that decision; a policy import that changes the active set therefore produces *new* rows
+that decision; a policy import that changes the active set therefore produces _new_ rows
 and can never mutate old snapshots.
 
 ## API
@@ -51,7 +53,7 @@ and can never mutate old snapshots.
 ### `GET /health`
 
 ```json
-{"status":"ok","policyPacks":"2","decisions":"0"}
+{ "status": "ok", "policyPacks": "2", "decisions": "0" }
 ```
 
 ### `POST /decisions`
@@ -81,18 +83,36 @@ Fetch one immutable snapshot, or the decision history of an applicant.
 
 Imports a pack. `201 CREATED` on insert, `200 UNCHANGED` on identical re-import,
 `409 POLICY_CONFLICT` when the `packId` exists with different content, `400
-VALIDATION_ERROR` with per-field details otherwise. Example body for the round-2 pack:
+VALIDATION_ERROR` with per-field details otherwise (including `DUPLICATE` certificate or
+disability-kind entries inside one rule). Imports are atomic under a lock: concurrent
+imports of the same `packId` commit exactly one content hash — requests matching the
+committed content succeed (one `CREATED`, the rest `UNCHANGED`), diverging content is
+rejected with `409`. Example body for the round-2 pack:
 
 ```json
 {
-  "packId": "LOC-RIVER-2026-02", "level": "LOCAL", "jurisdiction": "RIVER_CITY",
-  "effectiveFrom": "2026-09-01", "precedence": 210, "supersedes": "LOC-RIVER-2026-01",
+  "packId": "LOC-RIVER-2026-02",
+  "level": "LOCAL",
+  "jurisdiction": "RIVER_CITY",
+  "effectiveFrom": "2026-09-01",
+  "precedence": 210,
+  "supersedes": "LOC-RIVER-2026-01",
   "rules": [
-    {"ruleId":"LOC-RIVER-INCOME-2026-02","ruleVersion":1,"kind":"INCOME_THRESHOLD",
-     "thresholdFen":320000,"reasonEligible":"INCOME_WITHIN_THRESHOLD",
-     "reasonIneligible":"INCOME_EXCEEDS_THRESHOLD"},
-    {"ruleId":"LOC-RIVER-CERT-2026-02","ruleVersion":1,"kind":"LOW_INCOME_CERTIFICATE",
-     "certificates":["LOW_INCOME_A"],"reasonEligible":"LOCAL_LOW_INCOME_CERTIFICATE"}
+    {
+      "ruleId": "LOC-RIVER-INCOME-2026-02",
+      "ruleVersion": 1,
+      "kind": "INCOME_THRESHOLD",
+      "thresholdFen": 320000,
+      "reasonEligible": "INCOME_WITHIN_THRESHOLD",
+      "reasonIneligible": "INCOME_EXCEEDS_THRESHOLD"
+    },
+    {
+      "ruleId": "LOC-RIVER-CERT-2026-02",
+      "ruleVersion": 1,
+      "kind": "LOW_INCOME_CERTIFICATE",
+      "certificates": ["LOW_INCOME_A"],
+      "reasonEligible": "LOCAL_LOW_INCOME_CERTIFICATE"
+    }
   ]
 }
 ```
@@ -122,14 +142,18 @@ national pack is `422 NO_ACTIVE_NATIONAL_POLICY`.
   2. `NO_FIXED_INCOME_WAIVER` — national: disabled applicant with `fixedIncome=false` →
      `ECON_CHECK_WAIVED_NO_FIXED_INCOME` (no economic verification).
   3. `INCOME_THRESHOLD` — national: income ≤ national threshold → `INCOME_WITHIN_THRESHOLD`.
-  4. `LOW_INCOME_CERTIFICATE` — local broadening → `LOCAL_LOW_INCOME_CERTIFICATE`.
-  5. `INCOME_THRESHOLD` — local broadening (higher local threshold) →
+  4. `CRIMINAL_NOTICE_COVERAGE` — local broadening: may ADD covered disability kinds, may
+     never REMOVE a kind the national rule covers (a narrowing clause is traced as
+     `SKIPPED` with an explicit "cannot narrow" message).
+  5. `LOW_INCOME_CERTIFICATE` — local broadening → `LOCAL_LOW_INCOME_CERTIFICATE`.
+  6. `INCOME_THRESHOLD` — local broadening (higher local threshold) →
      `INCOME_WITHIN_THRESHOLD`; otherwise `INCOME_EXCEEDS_THRESHOLD` against the most
      permissive active threshold.
 - **Local packs may broaden but never narrow**: every national rule is evaluated before any
   local path, so a local pack can neither revoke nor pre-empt a national grant (property
-  tested), and a local threshold below the national one cannot refuse anyone the national
-  level accepts.
+  tested), a local threshold below the national one cannot refuse anyone the national
+  level accepts, and a local criminal-notice clause excluding VISION cannot revoke the
+  national `CRIMINAL_NOTICE_COVERED` grant.
 - Income comparison is `income <= threshold` (equal is within). Amounts are integer fen.
 
 Corpus review fixtures: APP-101 → `CRIMINAL_NOTICE_COVERED` (national wins over local
@@ -139,17 +163,23 @@ precedence); APP-102 → `ECON_CHECK_WAIVED_NO_FIXED_INCOME`; APP-103 →
 
 ## Tests
 
-`./gradlew test` runs 25 tests:
+`./gradlew test` runs 33 tests:
 
 - `DecisionEngineTest` — corpus fixtures, date boundaries (2026-03-01, 2026-08-31 vs
-  2026-09-01), overlap resolution, jurisdiction fallback, no-narrowing, certificate path.
-- `ApiTest` — health, import (create / unchanged / conflict), validation errors, 422,
-  snapshot immutability across a later import, historical-date replay, history.
-- `ConcurrencyTest` — 24 concurrent identical decisions converge to one snapshot row.
+  2026-09-01), overlap resolution, jurisdiction fallback, no-narrowing (threshold and the
+  same-day `LOC-RIVER-NARROW-2026-01` criminal-notice clause), local broadening of notice
+  coverage, certificate path.
+- `ApiTest` — health, import (create / unchanged / conflict / duplicate-certificate
+  rejection), validation errors, 422, snapshot immutability across a later import,
+  historical-date replay, history.
+- `ConcurrencyTest` — 24 concurrent identical decisions converge to one snapshot row; 17
+  concurrent imports of one pack (16 identical + 1 diverging) commit exactly one content
+  hash, with diverging content rejected.
 - `PolicyPropertyTest` (jqwik, JUnit platform) — property tests for half-open interval
-  membership and boundaries, for "local broadens but never narrows" over generated facts
-  and thresholds (including sub-national thresholds), and for interval-correct pack
-  selection at arbitrary dates.
+  membership and boundaries; "local broadens but never narrows" over generated facts and
+  thresholds; the 2026-08-31/2026-09-01 transition combined with the `LOW_INCOME_A`
+  certificate path; local criminal-notice clauses over generated kind sets (never narrow,
+  only broaden); interval-correct pack selection at arbitrary dates.
 
 ## Known limitations
 
@@ -160,7 +190,7 @@ precedence); APP-102 → `ECON_CHECK_WAIVED_NO_FIXED_INCOME`; APP-103 →
 - The migration runner splits on `;` after stripping `--` comment lines; it does not parse
   SQL string literals or triggers containing semicolons.
 - One national pack scope and one local pack per jurisdiction participate in a decision
-  (overlap collapses to the highest precedence); multiple *distinct* local jurisdictions in
+  (overlap collapses to the highest precedence); multiple _distinct_ local jurisdictions in
   one decision are out of scope.
 - No authentication/authorization on the API.
 - Reason codes are free-form strings owned by the packs; the engine guarantees stability by
