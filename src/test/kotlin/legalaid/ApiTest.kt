@@ -16,12 +16,15 @@ import legalaid.api.ErrorResponse
 import legalaid.api.ImportResponse
 import legalaid.api.PolicyPackImport
 import legalaid.api.RuleImport
+import legalaid.api.AppServices
 import legalaid.api.module
 import legalaid.db.Database
 import legalaid.db.DecisionRepository
 import legalaid.db.PolicyRepository
+import legalaid.db.ReviewRepository
 import legalaid.engine.DecisionEngine
 import legalaid.engine.DecisionService
+import legalaid.engine.ReviewService
 import legalaid.seed.SeedData
 import legalaid.support.AppJson
 import org.junit.jupiter.api.io.TempDir
@@ -39,7 +42,7 @@ class ApiTest {
     private data class Fixture(
         val policies: PolicyRepository,
         val decisions: DecisionRepository,
-        val service: DecisionService,
+        val services: AppServices,
     )
 
     private fun fixture(seedRoundTwo: Boolean = false): Fixture {
@@ -47,10 +50,12 @@ class ApiTest {
         db.migrate()
         val policies = PolicyRepository(db)
         val decisions = DecisionRepository(db)
+        val reviews = ReviewRepository(db)
         val engine = DecisionEngine(policies::contentHash)
         val service = DecisionService(policies, decisions, engine)
+        val reviewService = ReviewService(policies, decisions, reviews, engine)
         (SeedData.BASELINE + if (seedRoundTwo) SeedData.ROUND_TWO else emptyList()).forEach { policies.insert(it) }
-        return Fixture(policies, decisions, service)
+        return Fixture(policies, decisions, AppServices(policies, decisions, reviews, service, reviewService))
     }
 
     private fun decisionReq(
@@ -67,7 +72,7 @@ class ApiTest {
     @Test
     fun `health endpoint reports ok`() = testApplication {
         val f = fixture()
-        application { module(f.policies, f.decisions, f.service) }
+        application { module(f.services) }
         val res = client.get("/health")
         assertEquals(HttpStatusCode.OK, res.status)
         assertTrue(res.body<String>().contains("\"ok\""))
@@ -76,7 +81,7 @@ class ApiTest {
     @Test
     fun `decide APP-101 returns criminal notice coverage and persists snapshot`() = testApplication {
         val f = fixture()
-        application { module(f.policies, f.decisions, f.service) }
+        application { module(f.services) }
         val client = createClient { install(ContentNegotiation) { json(AppJson.instance) } }
 
         val res = client.post("/decisions") {
@@ -99,7 +104,7 @@ class ApiTest {
     @Test
     fun `identical decision request is idempotent and returns the same snapshot`() = testApplication {
         val f = fixture()
-        application { module(f.policies, f.decisions, f.service) }
+        application { module(f.services) }
         val client = createClient { install(ContentNegotiation) { json(AppJson.instance) } }
         val req = decisionReq("APP-102", fixedIncome = false, income = 0)
 
@@ -119,7 +124,7 @@ class ApiTest {
     @Test
     fun `importing round-2 pack does not alter old snapshots and enables date replay`() = testApplication {
         val f = fixture(seedRoundTwo = false)
-        application { module(f.policies, f.decisions, f.service) }
+        application { module(f.services) }
         val client = createClient { install(ContentNegotiation) { json(AppJson.instance) } }
         val req = decisionReq("APP-103", income = 300_000, date = "2026-08-31")
 
@@ -162,7 +167,7 @@ class ApiTest {
     @Test
     fun `identical re-import is a no-op, diverging re-import is rejected`() = testApplication {
         val f = fixture()
-        application { module(f.policies, f.decisions, f.service) }
+        application { module(f.services) }
         val client = createClient { install(ContentNegotiation) { json(AppJson.instance) } }
 
         val same = client.post("/policies/import") { contentType(ContentType.Application.Json); setBody(SeedData.LOCAL_RIVER_2026_01) }
@@ -178,7 +183,7 @@ class ApiTest {
     @Test
     fun `validation errors for unknown enum, malformed date, negative income`() = testApplication {
         val f = fixture()
-        application { module(f.policies, f.decisions, f.service) }
+        application { module(f.services) }
         val client = createClient { install(ContentNegotiation) { json(AppJson.instance) } }
 
         suspend fun post(req: DecisionRequest) = client.post("/decisions") {
@@ -206,7 +211,7 @@ class ApiTest {
     @Test
     fun `decision before any national policy yields 422`() = testApplication {
         val f = fixture()
-        application { module(f.policies, f.decisions, f.service) }
+        application { module(f.services) }
         val client = createClient { install(ContentNegotiation) { json(AppJson.instance) } }
         val res = client.post("/decisions") {
             contentType(ContentType.Application.Json)
@@ -219,7 +224,7 @@ class ApiTest {
     @Test
     fun `import rejects duplicate certificates and duplicate disability kinds in a rule`() = testApplication {
         val f = fixture()
-        application { module(f.policies, f.decisions, f.service) }
+        application { module(f.services) }
         val client = createClient { install(ContentNegotiation) { json(AppJson.instance) } }
 
         val dupCerts = PolicyPackImport(
@@ -244,7 +249,7 @@ class ApiTest {
     @Test
     fun `pack listing and lookup`() = testApplication {
         val f = fixture()
-        application { module(f.policies, f.decisions, f.service) }
+        application { module(f.services) }
         val packs = client.get("/policies")
         assertEquals(HttpStatusCode.OK, packs.status)
         assertTrue(packs.body<String>().contains("NAT-2026-01"))

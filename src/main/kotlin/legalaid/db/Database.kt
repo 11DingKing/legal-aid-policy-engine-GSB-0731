@@ -49,7 +49,7 @@ class Database(val url: String) {
 
     companion object {
         /** Repeatable, ordered migration files under resources/db/migration. */
-        private val MIGRATIONS = listOf(1 to "V1__init.sql")
+        private val MIGRATIONS = listOf(1 to "V1__init.sql", 2 to "V2__reviews.sql")
 
         fun file(path: String) = Database("jdbc:sqlite:$path")
     }

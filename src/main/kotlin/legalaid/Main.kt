@@ -2,12 +2,15 @@ package legalaid
 
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
+import legalaid.api.AppServices
 import legalaid.api.module
 import legalaid.db.Database
 import legalaid.db.DecisionRepository
 import legalaid.db.PolicyRepository
+import legalaid.db.ReviewRepository
 import legalaid.engine.DecisionEngine
 import legalaid.engine.DecisionService
+import legalaid.engine.ReviewService
 import legalaid.seed.SeedData
 
 /**
@@ -33,8 +36,10 @@ fun main(args: Array<String>) {
 
     val policies = PolicyRepository(db)
     val decisions = DecisionRepository(db)
+    val reviews = ReviewRepository(db)
     val engine = DecisionEngine(policies::contentHash)
     val service = DecisionService(policies, decisions, engine)
+    val reviewService = ReviewService(policies, decisions, reviews, engine)
 
     fun import(packs: List<legalaid.model.PolicyPack>) {
         packs.forEach { println("imported ${policies.insert(it).pack.packId} (${it.packId})") }
@@ -53,7 +58,7 @@ fun main(args: Array<String>) {
             }
             println("Legal aid policy engine listening on http://localhost:$port (db=$dbPath)")
             embeddedServer(Netty, port = port, host = "0.0.0.0") {
-                module(policies, decisions, service)
+                module(AppServices(policies, decisions, reviews, service, reviewService))
             }.start(wait = true)
         }
         else -> {

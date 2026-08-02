@@ -16,17 +16,29 @@ import legalaid.db.DecisionRepository
 import legalaid.db.ImportResult
 import legalaid.db.PolicyConflictException
 import legalaid.db.PolicyRepository
+import legalaid.db.ReviewRepository
 import legalaid.engine.DecisionService
+import legalaid.engine.ReviewService
 import legalaid.model.CertType
 import legalaid.model.DisabilityKind
 import legalaid.support.AppJson
 import kotlinx.serialization.SerializationException
 
-fun Application.module(
-    policies: PolicyRepository,
-    decisions: DecisionRepository,
-    service: DecisionService,
-) {
+/** Everything the HTTP layer needs, bundled to keep the module signature stable. */
+class AppServices(
+    val policies: PolicyRepository,
+    val decisions: DecisionRepository,
+    val reviews: ReviewRepository,
+    val decisionService: DecisionService,
+    val reviewService: ReviewService,
+)
+
+fun Application.module(services: AppServices) {
+    val policies = services.policies
+    val decisions = services.decisions
+    val reviews = services.reviews
+    val service = services.decisionService
+    val reviewService = services.reviewService
     install(ContentNegotiation) { json(AppJson.instance) }
 
     install(StatusPages) {
@@ -114,6 +126,24 @@ fun Application.module(
                 val applicantId = call.request.queryParameters["applicantId"]
                     ?: throw ApiException(400, "MISSING_PARAM", "query parameter 'applicantId' is required")
                 call.respond(decisions.history(applicantId))
+            }
+        }
+
+        route("/reviews") {
+            post {
+                val body = call.receive<ReviewRequest>()
+                call.respond(reviewService.review(body))
+            }
+            get("/{reviewId}") {
+                val id = call.parameters["reviewId"]!!
+                val review = reviews.findById(id)
+                    ?: throw ApiException(404, "REVIEW_NOT_FOUND", "No review with id '$id'")
+                call.respond(review)
+            }
+            get {
+                val originalId = call.request.queryParameters["originalDecisionId"]
+                    ?: throw ApiException(400, "MISSING_PARAM", "query parameter 'originalDecisionId' is required")
+                call.respond(reviews.findByOriginal(originalId))
             }
         }
     }

@@ -21,7 +21,7 @@ class ApiException(
 fun validationError(errors: List<FieldError>): Nothing =
     throw ApiException(400, "VALIDATION_ERROR", "Request failed validation", errors)
 
-private inline fun <reified T : Enum<T>> parseEnum(
+internal inline fun <reified T : Enum<T>> parseEnum(
     field: String,
     raw: String,
     errors: MutableList<FieldError>,
@@ -36,7 +36,7 @@ private inline fun <reified T : Enum<T>> parseEnum(
     return value
 }
 
-private fun parseDate(field: String, raw: String, errors: MutableList<FieldError>): LocalDate? =
+internal fun parseDate(field: String, raw: String, errors: MutableList<FieldError>): LocalDate? =
     try {
         LocalDate.parse(raw)
     } catch (e: DateTimeParseException) {

@@ -43,6 +43,11 @@ policy_pack_ids, policy_set_hash, eligible, reason_code, decisive_rule_id,
 decisive_pack_id, snapshot_json, created_at, UNIQUE(facts_hash, decision_date,
 policy_set_hash))` — one row per unique (facts, date, policy set). The unique key makes
   replays idempotent and collapses concurrent identical requests to a single snapshot.
+- `reviews(review_id PK, original_decision_id, decision_date, facts_json, facts_hash,
+policy_pack_ids, policy_set_hash, eligible, reason_code, review_json, created_at,
+UNIQUE(original_decision_id, facts_hash, decision_date, policy_set_hash))` (migration
+  V2) — review conclusions coexist per (fact version, policy set) without touching the
+  original decision row.
 
 `policy_set_hash` = SHA-256 over the `packId:contentHash` pairs of the packs selected for
 that decision; a policy import that changes the active set therefore produces _new_ rows
@@ -78,6 +83,40 @@ Repeating the same request returns the same `decisionId` (idempotent replay).
 ### `GET /decisions/{decisionId}` / `GET /decisions?applicantId=...`
 
 Fetch one immutable snapshot, or the decision history of an applicant.
+
+### `POST /reviews`
+
+Re-examines an original decision without rewriting it. Two independent dimensions:
+
+- **Fact correction** — `factsOverride` merges over the ORIGINAL facts (null fields keep
+  original values), producing a new fact version with its own `factsHash`.
+- **Policy backfill** — `policyMode=PINNED` (default) re-decides against the exact pack
+  versions bound in the original snapshot (verified by content hash);
+  `policyMode=CURRENT` re-decides against the packs imported now.
+
+```bash
+curl -X POST localhost:8080/reviews -H 'Content-Type: application/json' -d '{
+  "originalDecisionId":"DEC-...","factsOverride":{"monthlyIncomeFen":250000}}'
+curl -X POST localhost:8080/reviews -H 'Content-Type: application/json' -d '{
+  "originalDecisionId":"DEC-...","policyMode":"CURRENT","decisionDate":"2026-09-01"}'
+```
+
+The response references the original snapshot (`original`), the fact version used
+(`factVersion.source` = `ORIGINAL_SNAPSHOT` or `ORIGINAL_WITH_OVERRIDES`, with a
+field-level `diff` in declared field order), the policy version used (`policyVersion`
+with `addedVsOriginal` / `removedVsOriginal`), the full trace, and the reason transition:
+`reasonTransition.transition` = `GRANTED | LOST | UNCHANGED`, plus
+`invalidatedReasonCodes` (the original decisive reason when it no longer holds) and
+`hitReasonCodes` (the review's decisive reason). A correction review therefore never sees
+backfilled packs unless `CURRENT` is requested, and a backfill review never sees corrected
+facts unless an override is supplied — the two changes cannot be merged by accident.
+
+Reviews are idempotent on (original decision, fact version, date, policy set) and stored
+in their own table (`reviews`, migration V2): the original decision row is never touched.
+
+### `GET /reviews/{reviewId}` / `GET /reviews?originalDecisionId=...`
+
+Fetch one review, or all reviews of a decision (ordered by `created_at, review_id`).
 
 ### `POST /policies/import`
 
@@ -163,7 +202,7 @@ precedence); APP-102 → `ECON_CHECK_WAIVED_NO_FIXED_INCOME`; APP-103 →
 
 ## Tests
 
-`./gradlew test` runs 33 tests:
+`./gradlew test` runs 41 tests:
 
 - `DecisionEngineTest` — corpus fixtures, date boundaries (2026-03-01, 2026-08-31 vs
   2026-09-01), overlap resolution, jurisdiction fallback, no-narrowing (threshold and the
@@ -172,9 +211,14 @@ precedence); APP-102 → `ECON_CHECK_WAIVED_NO_FIXED_INCOME`; APP-103 →
 - `ApiTest` — health, import (create / unchanged / conflict / duplicate-certificate
   rejection), validation errors, 422, snapshot immutability across a later import,
   historical-date replay, history.
+- `ReviewApiTest` — fact-correction reviews pinned to the original policy set, policy-
+  backfill reviews on current packs, field-level diffs, hit/invalidated reason codes,
+  idempotent review replay, verifiable snapshot hashes, deterministic ordering of diffs /
+  pack selection / policy diffs, review validation errors.
 - `ConcurrencyTest` — 24 concurrent identical decisions converge to one snapshot row; 17
   concurrent imports of one pack (16 identical + 1 diverging) commit exactly one content
-  hash, with diverging content rejected.
+  hash; 16 concurrent APP-103 reviews (8 fact-correction + 8 policy-backfill) produce
+  exactly two coexisting conclusions that are not merged.
 - `PolicyPropertyTest` (jqwik, JUnit platform) — property tests for half-open interval
   membership and boundaries; "local broadens but never narrows" over generated facts and
   thresholds; the 2026-08-31/2026-09-01 transition combined with the `LOW_INCOME_A`
@@ -195,3 +239,8 @@ precedence); APP-102 → `ECON_CHECK_WAIVED_NO_FIXED_INCOME`; APP-103 →
 - No authentication/authorization on the API.
 - Reason codes are free-form strings owned by the packs; the engine guarantees stability by
   storing them verbatim in snapshots, not by a central registry.
+- `factsOverride` uses JSON null as "keep the original value", so a review cannot clear an
+  optional fact field (e.g. remove a disabilityKind) — only replace it.
+- A `PINNED` review re-executes against pack contents re-fetched by `packId` and verified
+  by content hash; it does not reconstruct packs from the snapshot itself (snapshots store
+  pack references, not full pack contents).
