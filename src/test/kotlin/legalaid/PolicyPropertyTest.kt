@@ -1,6 +1,13 @@
 package legalaid
 
 import legalaid.engine.DecisionEngine
+import legalaid.api.ApiException
+import legalaid.api.PolicyPackImport
+import legalaid.api.PolicyPackValidator
+import legalaid.api.RuleImport
+import legalaid.db.Database
+import legalaid.db.ImportResult
+import legalaid.db.PolicyRepository
 import legalaid.model.ApplicantFacts
 import legalaid.model.CaseType
 import legalaid.model.CertType
@@ -18,10 +25,13 @@ import net.jqwik.api.Arbitrary
 import net.jqwik.api.ForAll
 import net.jqwik.api.Property
 import net.jqwik.api.Provide
+import net.jqwik.api.constraints.IntRange
 import net.jqwik.api.constraints.LongRange
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import java.io.File
+import java.nio.file.Files
 import java.time.LocalDate
 
 /**
@@ -186,5 +196,119 @@ class PolicyPropertyTest {
         if (n.eligible) assertTrue(l.eligible, "local clause narrowed national notice coverage")
         val nationalKinds = setOf(DisabilityKind.VISION, DisabilityKind.HEARING, DisabilityKind.SPEECH)
         if (disability in nationalKinds || disability in localKinds) assertTrue(l.eligible)
+    }
+
+    // ---- Round-2 combination properties: import conflict, cert duplicates, boundary + broaden. ----
+
+    /** Fresh, migrated, empty repository backed by a temp SQLite file. */
+    private fun tempRepo(): PolicyRepository {
+        val dir = Files.createTempDirectory("legalaid-prop").toFile()
+        dir.deleteOnExit()
+        val db = Database("jdbc:sqlite:${File(dir, "prop.db").absolutePath}")
+        db.migrate()
+        return PolicyRepository(db)
+    }
+
+    private fun racePack(precedence: Int, threshold: Long) = PolicyPackValidator.validate(
+        PolicyPackImport(
+            packId = "LOC-RIVER-2026-02", level = "LOCAL", jurisdiction = "RIVER_CITY",
+            effectiveFrom = "2026-09-01", effectiveTo = null, precedence = precedence, supersedes = "LOC-RIVER-2026-01",
+            rules = listOf(
+                RuleImport("LOC-RIVER-INCOME-2026-02", 1, "INCOME_THRESHOLD", emptyList(), threshold, emptyList(),
+                    "INCOME_WITHIN_THRESHOLD", "INCOME_EXCEEDS_THRESHOLD"),
+                RuleImport("LOC-RIVER-CERT-2026-02", 1, "LOW_INCOME_CERTIFICATE", emptyList(), null, listOf("LOW_INCOME_A"),
+                    "LOCAL_LOW_INCOME_CERTIFICATE", null),
+            ),
+        ),
+    )
+
+    @Property(tries = 60)
+    fun `re-importing the same pack id is idempotent for identical content and rejected when it diverges`(
+        @ForAll @IntRange(min = 200, max = 260) precedence: Int,
+        @ForAll @LongRange(min = 300000, max = 400000) threshold: Long,
+    ) {
+        val repo = tempRepo()
+        val first = repo.insert(racePack(precedence, threshold))
+        assertTrue(first is ImportResult.Created)
+        val effectiveHash = first.contentHash
+
+        // Byte-identical re-import is always an idempotent no-op returning the same hash.
+        val again = repo.insert(racePack(precedence, threshold))
+        assertTrue(again is ImportResult.Unchanged)
+        assertEquals(effectiveHash, again.contentHash)
+
+        // Any diverging content for the same pack_id is rejected; the stored hash never changes.
+        val divergedPrecedence = repo.runCatching { insert(racePack(precedence + 1, threshold)) }
+        val divergedThreshold = repo.runCatching { insert(racePack(precedence, threshold + 1)) }
+        listOf(divergedPrecedence, divergedThreshold).forEach { r ->
+            val e = r.exceptionOrNull()
+            assertTrue(e is ApiException && e.code == "PACK_CONFLICT", "diverging re-import must 409")
+        }
+        assertEquals(effectiveHash, repo.find("LOC-RIVER-2026-02")!!.second)
+        assertEquals(1, repo.list().count { it.pack.packId == "LOC-RIVER-2026-02" })
+    }
+
+    @Provide
+    fun certLists(): Arbitrary<List<String>> =
+        Arbitraries.of("LOW_INCOME_A", "LOW_INCOME_B", "SUBSISTENCE_ALLOWANCE").list().ofMinSize(1).ofMaxSize(6)
+
+    @Property(tries = 100)
+    fun `a rule with duplicate certificates is always rejected, distinct sets are accepted`(
+        @ForAll("certLists") certs: List<String>,
+    ) {
+        val body = PolicyPackImport(
+            packId = "CERT-PROP", level = "LOCAL", jurisdiction = "RIVER_CITY",
+            effectiveFrom = "2026-09-01", precedence = 210,
+            rules = listOf(RuleImport("R", 1, "LOW_INCOME_CERTIFICATE", emptyList(), null, certs,
+                "LOCAL_LOW_INCOME_CERTIFICATE", null)),
+        )
+        val hasDuplicate = certs.size != certs.toSet().size
+        val result = runCatching { PolicyPackValidator.validate(body) }
+        if (hasDuplicate) {
+            val e = result.exceptionOrNull()
+            assertTrue(e is ApiException && e.code == "VALIDATION_ERROR" &&
+                e.details.any { it.code == "DUPLICATE" }, "duplicate certificates must be rejected")
+        } else {
+            assertTrue(result.isSuccess, "distinct certificate sets must validate")
+        }
+    }
+
+    @Property(tries = 300)
+    fun `08-31 uses the 280000 threshold and 09-01 uses 320000 with the certificate path broadening`(
+        @ForAll @LongRange(min = 0, max = 1_000_000) income: Long,
+        @ForAll holdsCertA: Boolean,
+    ) {
+        // Combination of the date boundary and "local only broadens": on 09-01 the round-2 pack must
+        // never make an 08-31-eligible applicant ineligible, and the certificate is a pure broadening.
+        val certs = if (holdsCertA) setOf(CertType.LOW_INCOME_A) else emptySet()
+        val facts = ApplicantFacts("A", "RIVER_CITY", CaseType.CIVIL, null, true, income, certs)
+        val d0831 = engine.decide(facts, LocalDate.parse("2026-08-31"), transitionPacks)
+        val d0901 = engine.decide(facts, LocalDate.parse("2026-09-01"), transitionPacks)
+
+        assertEquals(280000L, d0831.appliedThresholdFen)
+        // The 09-01 threshold (320000) never narrows the 08-31 result; certificate broadens further.
+        if (d0831.eligible) assertTrue(d0901.eligible, "round-2 pack narrowed a prior grant")
+        if (holdsCertA) {
+            assertTrue(d0901.eligible)
+            assertEquals("LOCAL_LOW_INCOME_CERTIFICATE", d0901.reasonCode)
+        } else {
+            assertEquals(income <= 320000, d0901.eligible)
+            if (d0901.eligible) assertEquals(320000L, d0901.appliedThresholdFen)
+        }
+    }
+
+    @Property(tries = 400)
+    fun `an arbitrary higher local income threshold only broadens the national income result`(
+        @ForAll @LongRange(min = 0, max = 2_000_000) income: Long,
+        @ForAll @LongRange(min = 200000, max = 2_000_000) localThreshold: Long,
+    ) {
+        // National threshold is 200000; a local threshold >= 200000 may only broaden eligibility.
+        val facts = ApplicantFacts("A", "RIVER_CITY", CaseType.CIVIL, null, true, income)
+        val date = LocalDate.parse("2026-06-01")
+        val nationalOnly = listOf(SeedData.NATIONAL)
+        val withLocal = nationalOnly + localPack(maxOf(localThreshold, 200000), emptySet())
+        val n = engine.decide(facts, date, nationalOnly)
+        val l = engine.decide(facts, date, withLocal)
+        if (n.eligible) assertTrue(l.eligible, "higher local threshold narrowed a national grant")
     }
 }

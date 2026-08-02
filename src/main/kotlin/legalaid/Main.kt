@@ -51,16 +51,20 @@ fun main(args: Array<String>) {
     val seedOnly = "--seed" in flags || opts["seed"] == "true"
     val serveOnly = "--serve" in flags || opts["serve"] == "true"
 
+    // The seeded corpus is the full round-2 set: national + both River City income packs plus the
+    // same-day narrowing clause. Imports are immutable and idempotent, so seeding is safe to repeat.
+    val corpus = SeedData.ALL
+
     when {
         seedOnly -> {
-            importAll(policies, SeedData.BASELINE)
-            println("Seeded ${SeedData.BASELINE.size} baseline packs into $dbPath")
+            importAll(policies, corpus)
+            println("Seeded ${corpus.size} packs into $dbPath")
         }
         else -> {
-            // Default `run`: seed the baseline once (idempotent), then serve.
+            // Default `run`: seed the corpus once (idempotent), then serve.
             if (!serveOnly && policies.isEmpty()) {
-                importAll(policies, SeedData.BASELINE)
-                println("Seeded ${SeedData.BASELINE.size} baseline packs into $dbPath")
+                importAll(policies, corpus)
+                println("Seeded ${corpus.size} packs into $dbPath")
             }
             val services = AppServices(policies, decisions, reviews, decisionService, reviewService)
             println("Starting legal-aid policy engine on http://0.0.0.0:$port (db=$dbPath)")

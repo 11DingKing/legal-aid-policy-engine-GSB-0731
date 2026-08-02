@@ -82,7 +82,9 @@ includes a `packSelection` list explaining which active packs were (not) selecte
 | `LOC-RIVER-2026-02` | LOCAL (RIVER_CITY) | 2026-09-01 → | 210 | Income threshold 320000 fen; `LOW_INCOME_A` certificate path |
 | `LOC-RIVER-NARROW-2026-01` | LOCAL (RIVER_CITY) | 2026-01-01 → | 150 | A clause that *tries* to narrow criminal-notice coverage to HEARING/SPEECH — proves locals can never narrow a national grant (used in tests, part of `SeedData.ALL`) |
 
-`./gradlew run` seeds only `BASELINE` (`NAT-2026-01` + `LOC-RIVER-2026-01`); import the rest via the API.
+`./gradlew run` seeds the full round-2 corpus — `NAT-2026-01`, `LOC-RIVER-2026-01`,
+`LOC-RIVER-2026-02`, and the `LOC-RIVER-NARROW-2026-01` clause. Seeding is idempotent (imports are
+immutable), so restarting the service never duplicates or mutates packs.
 
 ## Persistence & schema
 
@@ -173,21 +175,25 @@ ineligibility** — per the corpus.
 
 ## Tests
 
-`./gradlew test` runs 41 tests:
+`./gradlew test` runs 45 tests:
 
 - **DecisionEngineTest** (16) — precedence, half-open boundaries, waiver, certificate path, notice
   coverage union, no-narrow, threshold transitions, trace completeness.
-- **PolicyPropertyTest** (6, jqwik) — half-open interval membership/boundaries as properties, and
-  "a local pack never narrows the national outcome" (income + criminal-notice) across generated
-  inputs.
+- **PolicyPropertyTest** (10, jqwik) — half-open interval membership/boundaries as properties;
+  "a local pack never narrows the national outcome" (income + criminal-notice); the round-2
+  combination properties: re-import is idempotent for identical content and 409 for divergent
+  content, duplicate certificates in a rule are always rejected, the 2026-08-31 → 2026-09-01
+  threshold boundary (280000 → 320000) with the certificate path only broadening, and an arbitrary
+  higher local income threshold only broadens the national income result.
 - **ApiTest** (9) — health, decide + persist, idempotent replay, import created/unchanged/conflict,
   validation errors, no-national-policy 422, pack listing/lookup, round-2 import leaves old snapshots
   intact while enabling date replay.
 - **ReviewApiTest** (7) — PINNED vs CURRENT, historical replay, idempotent replay + fetch,
   verifiable/stable snapshot hashes, deterministic ordering, validation & not-found.
 - **ConcurrencyTest** (3) — concurrent identical decisions collapse to one snapshot; concurrent
-  diverging imports of one `pack_id` leave exactly one effective content hash; concurrent distinct
-  reviews of one decision coexist without merging.
+  imports of one `pack_id` mixing identical and diverging content leave exactly one effective
+  content hash (identical copies become no-ops, divergent ones are 409 conflicts); concurrent
+  distinct reviews of one decision coexist without merging.
 
 ## Known limitations
 

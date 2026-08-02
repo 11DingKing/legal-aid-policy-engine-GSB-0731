@@ -81,16 +81,25 @@ class ConcurrencyTest {
     fun `concurrent imports of the same pack - exactly one content hash becomes effective`() {
         val (_, _, repos) = services()
         val policies = repos.first
-        // Two diverging variants of the same pack_id, imported concurrently.
+        // Same pack_id submitted concurrently: some threads submit byte-identical content, others
+        // submit diverging content. Exactly one content hash may become effective.
         val base = PolicyPackImport(
             packId = "RACE", level = "LOCAL", jurisdiction = "RIVER_CITY", effectiveFrom = "2026-01-01",
             effectiveTo = null, precedence = 400, supersedes = null,
             rules = listOf(RuleImport("R", 1, "INCOME_THRESHOLD", emptyList(), 300000, emptyList(),
                 "INCOME_WITHIN_THRESHOLD", "INCOME_EXCEEDS_THRESHOLD")),
         )
-        val variants = (0 until 24).map {
-            legalaid.api.PolicyPackValidator.validate(base.copy(precedence = 400 + (it % 3)))
+        val variants = (0 until 24).map { i ->
+            // Two content groups, each submitted by many threads: group A is the base content,
+            // group B diverges by precedence. Whichever group wins the create, its other copies
+            // become no-ops and every copy of the losing group is rejected as a conflict.
+            val body = if (i % 2 == 0) base else base.copy(precedence = 401)
+            legalaid.api.PolicyPackValidator.validate(body)
         }
+        // There must be both identical and diverging submissions in the mix.
+        val distinctHashes = variants.map { policies.contentHash(it) }.toSet()
+        assertEquals(2, distinctHashes.size, "test must mix two distinct contents for one pack_id")
+
         val outcomes = runConcurrently(variants.size) { i ->
             runCatching { policies.insert(variants[i]) }
         }
@@ -99,13 +108,18 @@ class ConcurrencyTest {
         val unchanged = successes.filterIsInstance<ImportResult.Unchanged>()
         val conflicts = outcomes.mapNotNull { it.exceptionOrNull() }
 
-        // Exactly one create wins the pack_id; there is exactly one stored row.
+        // Exactly one create wins the pack_id; there is exactly one stored row / effective hash.
         assertEquals(1, created.size, "exactly one import may create the pack_id")
         val stored = policies.find("RACE")!!
         val effectiveHash = stored.second
         assertEquals(created.single().contentHash, effectiveHash)
+        assertEquals(1, policies.list().count { it.pack.packId == "RACE" })
         // Every non-conflicting import agrees on the single effective content hash...
         successes.forEach { assertEquals(effectiveHash, it.contentHash) }
+        // Submissions matching the winner become no-ops; the rest are rejected as conflicts.
+        assertTrue(unchanged.isNotEmpty(), "identical submissions after the winner must be no-ops")
+        assertTrue(conflicts.isNotEmpty(), "diverging submissions must be rejected as conflicts")
+        conflicts.forEach { assertTrue(it is legalaid.api.ApiException && (it as legalaid.api.ApiException).code == "PACK_CONFLICT") }
         // ...and every attempt is accounted for as created, unchanged, or a rejected conflict.
         assertEquals(variants.size, created.size + unchanged.size + conflicts.size)
     }
