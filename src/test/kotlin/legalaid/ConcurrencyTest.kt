@@ -1,0 +1,134 @@
+package legalaid
+
+import legalaid.api.DecisionRequest
+import legalaid.api.FactsOverride
+import legalaid.api.PolicyPackImport
+import legalaid.api.ReviewRequest
+import legalaid.api.RuleImport
+import legalaid.db.Database
+import legalaid.db.DecisionRepository
+import legalaid.db.ImportResult
+import legalaid.db.PolicyRepository
+import legalaid.db.ReviewRepository
+import legalaid.engine.DecisionEngine
+import legalaid.engine.DecisionService
+import legalaid.engine.ReviewService
+import legalaid.model.PolicyPack
+import legalaid.seed.SeedData
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class ConcurrencyTest {
+    lateinit var dir: File
+
+    @AfterTest
+    fun cleanup() {
+        if (::dir.isInitialized) dir.deleteRecursively()
+    }
+
+    private fun services(): Triple<DecisionService, ReviewService, Pair<PolicyRepository, Pair<DecisionRepository, ReviewRepository>>> {
+        dir = Files.createTempDirectory("legalaid-conc").toFile()
+        val db = Database("jdbc:sqlite:${File(dir, "test.db").absolutePath}")
+        db.migrate()
+        val policies = PolicyRepository(db)
+        val decisions = DecisionRepository(db)
+        val reviews = ReviewRepository(db)
+        val engine = DecisionEngine { policies.contentHash(it) }
+        SeedData.BASELINE.forEach { policies.insert(it) }
+        return Triple(
+            DecisionService(policies, decisions, engine),
+            ReviewService(policies, decisions, reviews, engine),
+            policies to (decisions to reviews),
+        )
+    }
+
+    private fun <T> runConcurrently(count: Int, block: (Int) -> T): List<T> {
+        val pool = Executors.newFixedThreadPool(minOf(count, 16))
+        val start = CountDownLatch(1)
+        val results = ConcurrentHashMap<Int, T>()
+        val futures = (0 until count).map { i ->
+            pool.submit {
+                start.await()
+                results[i] = block(i)
+            }
+        }
+        start.countDown()
+        futures.forEach { it.get(30, TimeUnit.SECONDS) }
+        pool.shutdown()
+        return (0 until count).map { results[it]!! }
+    }
+
+    @Test
+    fun `concurrent identical decisions collapse to one immutable snapshot`() {
+        val (decisionService, _, repos) = services()
+        val decisions = repos.second.first
+        val req = DecisionRequest("APP", "RIVER_CITY", "CIVIL", null, true, 270000, emptyList(), "2026-03-01")
+        val results = runConcurrently(24) { decisionService.decide(req) }
+        val ids = results.map { it.decisionId }.toSet()
+        assertEquals(1, ids.size, "all identical decisions must collapse to a single snapshot id")
+        assertEquals(1, decisions.count())
+    }
+
+    @Test
+    fun `concurrent imports of the same pack - exactly one content hash becomes effective`() {
+        val (_, _, repos) = services()
+        val policies = repos.first
+        // Two diverging variants of the same pack_id, imported concurrently.
+        val base = PolicyPackImport(
+            packId = "RACE", level = "LOCAL", jurisdiction = "RIVER_CITY", effectiveFrom = "2026-01-01",
+            effectiveTo = null, precedence = 400, supersedes = null,
+            rules = listOf(RuleImport("R", 1, "INCOME_THRESHOLD", emptyList(), 300000, emptyList(),
+                "INCOME_WITHIN_THRESHOLD", "INCOME_EXCEEDS_THRESHOLD")),
+        )
+        val variants = (0 until 24).map {
+            legalaid.api.PolicyPackValidator.validate(base.copy(precedence = 400 + (it % 3)))
+        }
+        val outcomes = runConcurrently(variants.size) { i ->
+            runCatching { policies.insert(variants[i]) }
+        }
+        val successes = outcomes.mapNotNull { it.getOrNull() }
+        val created = successes.filterIsInstance<ImportResult.Created>()
+        val unchanged = successes.filterIsInstance<ImportResult.Unchanged>()
+        val conflicts = outcomes.mapNotNull { it.exceptionOrNull() }
+
+        // Exactly one create wins the pack_id; there is exactly one stored row.
+        assertEquals(1, created.size, "exactly one import may create the pack_id")
+        val stored = policies.find("RACE")!!
+        val effectiveHash = stored.second
+        assertEquals(created.single().contentHash, effectiveHash)
+        // Every non-conflicting import agrees on the single effective content hash...
+        successes.forEach { assertEquals(effectiveHash, it.contentHash) }
+        // ...and every attempt is accounted for as created, unchanged, or a rejected conflict.
+        assertEquals(variants.size, created.size + unchanged.size + conflicts.size)
+    }
+
+    @Test
+    fun `concurrent fact-correction and policy-backfill reviews coexist without merging`() {
+        val (decisionService, reviewService, repos) = services()
+        val policies = repos.first
+        val reviews = repos.second.second
+        val original = decisionService.decide(
+            DecisionRequest("APP-103", "RIVER_CITY", "CIVIL", "MOBILITY", true, 300000, emptyList(), "2026-08-31"))
+        policies.insert(SeedData.LOCAL_RIVER_2026_02)
+
+        // Two genuinely different reviews of the same original decision, run concurrently.
+        val factCorrection = ReviewRequest(original.decisionId, null, "PINNED", FactsOverride(monthlyIncomeFen = 250000))
+        val policyBackfill = ReviewRequest(original.decisionId, "2026-09-01", "CURRENT", null)
+        val outcomes = runConcurrently(16) { i ->
+            if (i % 2 == 0) reviewService.review(factCorrection) else reviewService.review(policyBackfill)
+        }
+        val distinct = outcomes.map { it.reviewId }.toSet()
+        // The two distinct reviews must not merge, but each replays idempotently -> exactly 2 rows.
+        assertEquals(2, distinct.size)
+        assertEquals(2, reviews.count())
+        assertEquals(2, reviews.findByOriginal(original.decisionId).size)
+    }
+}
