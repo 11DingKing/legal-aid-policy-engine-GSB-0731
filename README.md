@@ -1,18 +1,167 @@
 # Legal Aid Policy Engine
 
-Blank 0-1 baseline for a versioned legal-aid eligibility decision service. There is intentionally no implementation or reference test suite in `main`.
+Versioned legal-aid eligibility decision service. It imports national and local policy
+packs, accepts applicant facts, and returns — for a requested decision date — an
+eligibility result with a stable reason code, the rules that fired, and a human-readable
+trace. Every decision is persisted as an immutable snapshot bound to the exact policy
+versions used, so staff can later explain *why* a past decision was made even after
+policies have been updated.
 
-## Source material
+Business fixtures (stable IDs, effective dates, precedence, reason codes, review cases)
+come from `materials/policy-corpus.md`.
 
-`materials/policy-corpus.md` is the authoritative business fixture. Stable IDs, effective dates, precedence, reason codes, and review cases must remain traceable across all rounds.
+## Setup
 
-## Required delivery contract
+Requirements: JDK 17+. No Docker.
 
-- Kotlin with Ktor and SQLite.
-- HTTP API, persistence, migrations or repeatable schema setup, automated tests, and seed/import support.
-- Decisions are immutable snapshots tied to one policy version and expose deterministic reason codes and a readable trace.
-- Native verification after implementation: `./gradlew test`, `./gradlew run`, then exercise the documented health and decision endpoints.
-- README must document setup, schema, API examples, policy precedence, and known limitations.
+```bash
+./gradlew test          # unit + API + concurrency + property-based tests
+./gradlew run           # migrate, seed baseline packs if DB is empty, serve on :8080
+./gradlew run --args="seed"                    # import ALL corpus packs (incl. round-2) and exit
+./gradlew run --args="serve --db=/tmp/x.db --port=9090"
+```
 
-Docker is not part of this project contract.
+Environment variables `LEGAL_AID_DB` and `PORT` are honoured as well. The database is a
+single SQLite file (`legalaid.db` by default), WAL mode. On an empty database the server
+auto-seeds the corpus baseline packs `NAT-2026-01` and `LOC-RIVER-2026-01`; the round-2
+pack `LOC-RIVER-2026-02` is imported later through the API (or `seed`), mirroring how the
+corpus introduces it.
 
+## Schema
+
+`src/main/resources/db/migration/V1__init.sql` (repeatable runner in `Database.migrate()`,
+tracked in `schema_migrations`):
+
+- `policy_packs(pack_id PK, level, jurisdiction, effective_from, effective_to, precedence,
+  supersedes, content_json, content_hash, imported_at)` — packs are **immutable**:
+  re-importing identical content is a no-op, diverging content for an existing `pack_id`
+  is rejected with `409 POLICY_CONFLICT`.
+- `decisions(decision_id PK, applicant_id, decision_date, facts_json, facts_hash,
+  policy_pack_ids, policy_set_hash, eligible, reason_code, decisive_rule_id,
+  decisive_pack_id, snapshot_json, created_at, UNIQUE(facts_hash, decision_date,
+  policy_set_hash))` — one row per unique (facts, date, policy set). The unique key makes
+  replays idempotent and collapses concurrent identical requests to a single snapshot.
+
+`policy_set_hash` = SHA-256 over the `packId:contentHash` pairs of the packs selected for
+that decision; a policy import that changes the active set therefore produces *new* rows
+and can never mutate old snapshots.
+
+## API
+
+### `GET /health`
+
+```json
+{"status":"ok","policyPacks":"2","decisions":"0"}
+```
+
+### `POST /decisions`
+
+```bash
+curl -X POST localhost:8080/decisions -H 'Content-Type: application/json' -d '{
+  "applicantId":"APP-103","jurisdiction":"RIVER_CITY","caseType":"CIVIL",
+  "disabilityKind":"MOBILITY","fixedIncome":true,"monthlyIncomeFen":300000,
+  "decisionDate":"2026-08-31"}'
+```
+
+Response (abridged): `eligible`, `reasonCode`, `decisiveRule{ruleId, ruleVersion, packId}`,
+`appliedThresholdFen`, `factsHash`, `policyPacks[{packId, contentHash}]`, `policySetHash`,
+`explanation`, and `trace[]` where each step carries `ruleId`, `ruleVersion`, `packId`,
+`level`, `precedence`, `precedenceSource`, the `factFields` it inspected, an outcome
+(`ELIGIBLE / NOT_MATCHED / INELIGIBLE / SKIPPED`) and a readable message. `packSelection[]`
+records which packs were considered, which were skipped (gap / other jurisdiction /
+overlap superseded) and why.
+
+Repeating the same request returns the same `decisionId` (idempotent replay).
+
+### `GET /decisions/{decisionId}` / `GET /decisions?applicantId=...`
+
+Fetch one immutable snapshot, or the decision history of an applicant.
+
+### `POST /policies/import`
+
+Imports a pack. `201 CREATED` on insert, `200 UNCHANGED` on identical re-import,
+`409 POLICY_CONFLICT` when the `packId` exists with different content, `400
+VALIDATION_ERROR` with per-field details otherwise. Example body for the round-2 pack:
+
+```json
+{
+  "packId": "LOC-RIVER-2026-02", "level": "LOCAL", "jurisdiction": "RIVER_CITY",
+  "effectiveFrom": "2026-09-01", "precedence": 210, "supersedes": "LOC-RIVER-2026-01",
+  "rules": [
+    {"ruleId":"LOC-RIVER-INCOME-2026-02","ruleVersion":1,"kind":"INCOME_THRESHOLD",
+     "thresholdFen":320000,"reasonEligible":"INCOME_WITHIN_THRESHOLD",
+     "reasonIneligible":"INCOME_EXCEEDS_THRESHOLD"},
+    {"ruleId":"LOC-RIVER-CERT-2026-02","ruleVersion":1,"kind":"LOW_INCOME_CERTIFICATE",
+     "certificates":["LOW_INCOME_A"],"reasonEligible":"LOCAL_LOW_INCOME_CERTIFICATE"}
+  ]
+}
+```
+
+### `GET /policies` / `GET /policies/{packId}`
+
+List / inspect imported packs with their content hashes.
+
+### Errors
+
+`{"error":{"code","message","details":[{"field","code","message"}]}}`. Unknown enum values
+(e.g. `disabilityKind: "PSYCHIC"`), malformed dates (`2026-13-01`) and negative income are
+`400 VALIDATION_ERROR` — never silent ineligibility. A decision date with no active
+national pack is `422 NO_ACTIVE_NATIONAL_POLICY`.
+
+## Decision model and precedence
+
+- Effective intervals are **half-open** `[effectiveFrom, effectiveTo)`; a missing end is
+  open-ended. Active on `effectiveFrom`, inactive on `effectiveTo`.
+- Pack selection per scope (national / local-for-jurisdiction): among overlapping active
+  packs the **highest `precedence`** wins (ties: later `effectiveFrom`, then `packId` —
+  deterministic). Interval gaps simply mean that scope contributes no pack; overlaps are
+  resolved, and both cases are recorded in `packSelection`.
+- Rule evaluation order (first grant wins; later steps traced as `SKIPPED`):
+  1. `CRIMINAL_NOTICE_COVERAGE` — national: `caseType=CRIMINAL_NOTICE` and
+     `disabilityKind ∈ {VISION, HEARING, SPEECH}` → `CRIMINAL_NOTICE_COVERED`.
+  2. `NO_FIXED_INCOME_WAIVER` — national: disabled applicant with `fixedIncome=false` →
+     `ECON_CHECK_WAIVED_NO_FIXED_INCOME` (no economic verification).
+  3. `INCOME_THRESHOLD` — national: income ≤ national threshold → `INCOME_WITHIN_THRESHOLD`.
+  4. `LOW_INCOME_CERTIFICATE` — local broadening → `LOCAL_LOW_INCOME_CERTIFICATE`.
+  5. `INCOME_THRESHOLD` — local broadening (higher local threshold) →
+     `INCOME_WITHIN_THRESHOLD`; otherwise `INCOME_EXCEEDS_THRESHOLD` against the most
+     permissive active threshold.
+- **Local packs may broaden but never narrow**: every national rule is evaluated before any
+  local path, so a local pack can neither revoke nor pre-empt a national grant (property
+  tested), and a local threshold below the national one cannot refuse anyone the national
+  level accepts.
+- Income comparison is `income <= threshold` (equal is within). Amounts are integer fen.
+
+Corpus review fixtures: APP-101 → `CRIMINAL_NOTICE_COVERED` (national wins over local
+precedence); APP-102 → `ECON_CHECK_WAIVED_NO_FIXED_INCOME`; APP-103 →
+`INCOME_EXCEEDS_THRESHOLD` (threshold 280000) on 2026-08-31, `INCOME_WITHIN_THRESHOLD`
+(320000, pack `LOC-RIVER-2026-02`) on 2026-09-01.
+
+## Tests
+
+`./gradlew test` runs 25 tests:
+
+- `DecisionEngineTest` — corpus fixtures, date boundaries (2026-03-01, 2026-08-31 vs
+  2026-09-01), overlap resolution, jurisdiction fallback, no-narrowing, certificate path.
+- `ApiTest` — health, import (create / unchanged / conflict), validation errors, 422,
+  snapshot immutability across a later import, historical-date replay, history.
+- `ConcurrencyTest` — 24 concurrent identical decisions converge to one snapshot row.
+- `PolicyPropertyTest` (jqwik, JUnit platform) — property tests for half-open interval
+  membership and boundaries, for "local broadens but never narrows" over generated facts
+  and thresholds (including sub-national thresholds), and for interval-correct pack
+  selection at arbitrary dates.
+
+## Known limitations
+
+- The corpus does not state the national income threshold; it is modelled as **200000 fen**
+  in the seed pack (any value below the local 280000 preserves the corpus outcomes).
+- Single shared JDBC connection guarded by a lock — correct and sufficient for SQLite's
+  single-writer model, but throughput is bounded; horizontal scaling would need a client/server DB.
+- The migration runner splits on `;` after stripping `--` comment lines; it does not parse
+  SQL string literals or triggers containing semicolons.
+- One national pack scope and one local pack per jurisdiction participate in a decision
+  (overlap collapses to the highest precedence); multiple *distinct* local jurisdictions in
+  one decision are out of scope.
+- No authentication/authorization on the API.
+- Reason codes are free-form strings owned by the packs; the engine guarantees stability by
+  storing them verbatim in snapshots, not by a central registry.
