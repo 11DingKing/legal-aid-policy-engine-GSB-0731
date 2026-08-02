@@ -142,6 +142,49 @@ class ReviewApiTest {
     }
 
     @Test
+    fun `reason chain is replayable - identical re-review reproduces the whole chain and is fetchable`() = testApplication {
+        val f = fixture(); application { module(f.services) }
+        val client = jsonClient()
+        val original = decide(client, app103)
+        client.post("/policies/import") { contentType(ContentType.Application.Json); setBody(importBody(SeedData.LOCAL_RIVER_2026_02)) }
+
+        // A review combining a fact correction and a policy backfill produces a full reason chain.
+        val req = ReviewRequest(original.decisionId, "2026-09-01", "CURRENT",
+            FactsOverride(monthlyIncomeFen = 100000, certificates = listOf("LOW_INCOME_A")))
+        val first = AppJson.instance.decodeFromString<ReviewResponse>(review(client, req).bodyAsText())
+
+        // The chain references: original snapshot, round-2 local version, and its own fact version.
+        assertEquals(original.decisionId, first.original.decisionId)
+        assertEquals(original.reasonCode, first.original.reasonCode)
+        assertTrue(first.policyVersion.addedVsOriginal.contains("LOC-RIVER-2026-02"))
+        assertEquals("ORIGINAL_WITH_OVERRIDES", first.factVersion.source)
+        assertTrue(first.trace.isNotEmpty())
+        assertTrue(first.hitReasonCodes.contains(first.reasonCode))
+        // A changed conclusion invalidates the original reason code.
+        if (first.reasonCode != original.reasonCode) {
+            assertTrue(first.invalidatedReasonCodes.contains(original.reasonCode))
+        }
+
+        // Replaying the identical request reproduces the entire chain byte-for-byte (idempotent).
+        val second = AppJson.instance.decodeFromString<ReviewResponse>(review(client, req).bodyAsText())
+        assertEquals(first.reviewId, second.reviewId)
+        assertEquals(first.reasonCode, second.reasonCode)
+        assertEquals(first.trace, second.trace)
+        assertEquals(first.packSelection, second.packSelection)
+        assertEquals(first.reasonTransition, second.reasonTransition)
+        assertEquals(first.hitReasonCodes, second.hitReasonCodes)
+        assertEquals(first.invalidatedReasonCodes, second.invalidatedReasonCodes)
+        assertEquals(1, f.services.reviews.count())
+
+        // The persisted snapshot fetched by id carries the same replayable chain.
+        val stored = AppJson.instance.decodeFromString<ReviewResponse>(
+            client.get("/reviews/${first.reviewId}").bodyAsText())
+        assertEquals(first, stored)
+        // Re-decoding the stored trace deterministically yields the same reason chain.
+        assertEquals(first.trace.map { it.ruleId to it.outcome }, stored.trace.map { it.ruleId to it.outcome })
+    }
+
+    @Test
     fun `review replay is idempotent and fetches by id and by original`() = testApplication {
         val f = fixture(); application { module(f.services) }
         val client = jsonClient()

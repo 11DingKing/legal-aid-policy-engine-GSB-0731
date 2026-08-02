@@ -24,6 +24,8 @@ import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class ConcurrencyTest {
@@ -131,18 +133,60 @@ class ConcurrencyTest {
         val reviews = repos.second.second
         val original = decisionService.decide(
             DecisionRequest("APP-103", "RIVER_CITY", "CIVIL", "MOBILITY", true, 300000, emptyList(), "2026-08-31"))
+        assertFalse(original.eligible) // 300000 exceeds baseline 280000 threshold on 08-31
         policies.insert(SeedData.LOCAL_RIVER_2026_02)
 
-        // Two genuinely different reviews of the same original decision, run concurrently.
+        // Two genuinely different reviews of the same original decision, run concurrently:
+        //  - fact correction: income -> 250000, PINNED to the ORIGINAL policy set (no round-2 pack);
+        //  - policy backfill: original facts, CURRENT packs on 2026-09-01 (round-2 threshold 320000).
         val factCorrection = ReviewRequest(original.decisionId, null, "PINNED", FactsOverride(monthlyIncomeFen = 250000))
         val policyBackfill = ReviewRequest(original.decisionId, "2026-09-01", "CURRENT", null)
         val outcomes = runConcurrently(16) { i ->
-            if (i % 2 == 0) reviewService.review(factCorrection) else reviewService.review(policyBackfill)
+            val isFactCorrection = i % 2 == 0
+            isFactCorrection to (if (isFactCorrection) reviewService.review(factCorrection) else reviewService.review(policyBackfill))
         }
-        val distinct = outcomes.map { it.reviewId }.toSet()
-        // The two distinct reviews must not merge, but each replays idempotently -> exactly 2 rows.
-        assertEquals(2, distinct.size)
+        val factReviews = outcomes.filter { it.first }.map { it.second }
+        val policyReviews = outcomes.filter { !it.first }.map { it.second }
+
+        // Each request replays idempotently to a single stable review row; the two never merge.
+        val factId = factReviews.map { it.reviewId }.toSet()
+        val policyId = policyReviews.map { it.reviewId }.toSet()
+        assertEquals(1, factId.size, "all fact-correction replays collapse to one review")
+        assertEquals(1, policyId.size, "all policy-backfill replays collapse to one review")
+        assertNotEquals(factId.single(), policyId.single(), "the two distinct reviews must not merge")
         assertEquals(2, reviews.count())
         assertEquals(2, reviews.findByOriginal(original.decisionId).size)
+
+        // The fact-correction review used its OWN fact version against the ORIGINAL policy snapshot:
+        // corrected income within the baseline (280000) threshold, no round-2 pack in scope.
+        val fc = factReviews.first()
+        assertTrue(fc.eligible)
+        assertEquals("INCOME_WITHIN_THRESHOLD", fc.reasonCode)
+        assertEquals("ORIGINAL_WITH_OVERRIDES", fc.factVersion.source)
+        assertEquals(original.policySetHash, fc.policyVersion.policySetHash)
+        assertTrue(fc.policyVersion.addedVsOriginal.isEmpty(), "PINNED review must not gain round-2 pack")
+        assertTrue(fc.policyVersion.packs.none { it.packId == "LOC-RIVER-2026-02" })
+        assertEquals(250000L, fc.factVersion.facts.monthlyIncomeFen)
+        assertTrue(fc.factVersion.diff.any { it.field == "monthlyIncomeFen" && it.after == "250000" })
+        assertEquals("LOC-RIVER-INCOME-2026-01", fc.decisiveRule.ruleId)
+
+        // The policy-backfill review used the ORIGINAL facts against the round-2 policy snapshot:
+        // original income 300000 within the round-2 (320000) threshold on 2026-09-01.
+        val pb = policyReviews.first()
+        assertTrue(pb.eligible)
+        assertEquals("INCOME_WITHIN_THRESHOLD", pb.reasonCode)
+        assertEquals("ORIGINAL_SNAPSHOT", pb.factVersion.source)
+        assertEquals(300000L, pb.factVersion.facts.monthlyIncomeFen)
+        assertTrue(pb.factVersion.diff.isEmpty(), "backfill kept the original facts unchanged")
+        assertTrue(pb.policyVersion.addedVsOriginal.contains("LOC-RIVER-2026-02"))
+        assertEquals("LOC-RIVER-INCOME-2026-02", pb.decisiveRule.ruleId)
+
+        // The two conclusions are genuinely distinct fact+policy versions, not a merged result.
+        assertNotEquals(fc.factVersion.factsHash, pb.factVersion.factsHash)
+        assertNotEquals(fc.policyVersion.policySetHash, pb.policyVersion.policySetHash)
+        // Neither review rewrote the original snapshot.
+        val originalNow = repos.second.first.findById(original.decisionId)!!
+        assertFalse(originalNow.eligible)
+        assertEquals(original.policySetHash, originalNow.policySetHash)
     }
 }
