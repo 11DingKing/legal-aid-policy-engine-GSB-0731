@@ -1,6 +1,7 @@
 .gradle/
 build/
 out/
+data/
 *.db
 *.sqlite*
 *.log
