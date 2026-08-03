@@ -12,6 +12,7 @@ import kotlinx.serialization.json.Json
 import org.legalaid.domain.*
 import org.legalaid.engine.DecisionService
 import org.legalaid.engine.NoApplicablePolicyException
+import org.legalaid.policy.PolicyConflictException
 import org.legalaid.policy.PolicyImportException
 import org.legalaid.policy.PolicyRepository
 import org.legalaid.snapshot.SnapshotStore
@@ -44,6 +45,12 @@ fun Application.configureStatusPages() {
         exception<PolicyImportException> { call, cause ->
             call.respond(
                 HttpStatusCode.BadRequest,
+                ErrorResponse(cause.message!!)
+            )
+        }
+        exception<PolicyConflictException> { call, cause ->
+            call.respond(
+                HttpStatusCode.Conflict,
                 ErrorResponse(cause.message!!)
             )
         }
@@ -162,7 +169,7 @@ private fun ImportPolicyRequest.toDomain(): PolicyPack {
     }
     return PolicyPack(
         id = id,
-        version = 0,
+        version = version,
         scope = scope,
         jurisdiction = jurisdiction,
         precedence = precedence,

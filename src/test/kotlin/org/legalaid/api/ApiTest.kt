@@ -287,4 +287,78 @@ class ApiTest {
         assertTrue(body.contains("LOC-RIVER-2026-01"))
         assertTrue(body.contains("LOC-RIVER-2026-02"))
     }
+
+    @Test
+    fun `importing same explicit version with different content returns 409 conflict`() = testApplication {
+        application { testModule() }
+        val first = client.post("/api/v1/policies/import") {
+            contentType(ContentType.Application.Json)
+            setBody(
+                """
+                {
+                  "id": "LOC-API-CONFLICT",
+                  "scope": "LOCAL",
+                  "jurisdiction": "RIVER_CITY",
+                  "precedence": 820,
+                  "version": 1,
+                  "effectiveFrom": "2036-01-01",
+                  "rules": [
+                    { "id": "AC-TH", "ruleType": "INCOME_THRESHOLD", "thresholdFen": 300000 }
+                  ]
+                }
+                """.trimIndent()
+            )
+        }
+        assertEquals(HttpStatusCode.Created, first.status)
+
+        val second = client.post("/api/v1/policies/import") {
+            contentType(ContentType.Application.Json)
+            setBody(
+                """
+                {
+                  "id": "LOC-API-CONFLICT",
+                  "scope": "LOCAL",
+                  "jurisdiction": "RIVER_CITY",
+                  "precedence": 820,
+                  "version": 1,
+                  "effectiveFrom": "2036-01-01",
+                  "rules": [
+                    { "id": "AC-TH", "ruleType": "INCOME_THRESHOLD", "thresholdFen": 400000 }
+                  ]
+                }
+                """.trimIndent()
+            )
+        }
+        assertEquals(HttpStatusCode.Conflict, second.status)
+        assertTrue(second.bodyAsText().contains("different content hash", ignoreCase = true))
+    }
+
+    @Test
+    fun `importing narrowing criminal-notice clause returns 400`() = testApplication {
+        application { testModule() }
+        val resp = client.post("/api/v1/policies/import") {
+            contentType(ContentType.Application.Json)
+            setBody(
+                """
+                {
+                  "id": "LOC-API-NARROW-CRIM",
+                  "scope": "LOCAL",
+                  "jurisdiction": "RIVER_CITY",
+                  "precedence": 830,
+                  "effectiveFrom": "2026-01-01",
+                  "rules": [
+                    {
+                      "id": "NC-CRIM",
+                      "ruleType": "CRIMINAL_NOTICE",
+                      "coveredDisabilityKinds": ["HEARING", "SPEECH"],
+                      "coveredCaseTypes": ["CRIMINAL_NOTICE"]
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+        }
+        assertEquals(HttpStatusCode.BadRequest, resp.status)
+        assertTrue(resp.bodyAsText().contains("VISION", ignoreCase = true))
+    }
 }

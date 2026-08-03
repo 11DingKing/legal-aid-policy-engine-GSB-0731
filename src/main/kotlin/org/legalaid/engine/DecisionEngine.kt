@@ -141,8 +141,8 @@ class DecisionEngine(private val policyRepo: PolicyRepository) {
 
     private fun selectWinner(entries: List<TraceEntry>): TraceEntry {
         return entries.maxWith(
-            compareByDescending<TraceEntry> { it.precedence }
-                .thenByDescending { ruleTypePriority.indexOf(it.ruleType) }
+            compareBy<TraceEntry> { it.precedence }
+                .thenBy { -ruleTypePriority.indexOf(it.ruleType) }
         )
     }
 

@@ -83,5 +83,6 @@ data class ImportPolicyRequest(
     val effectiveFrom: String,
     val effectiveTo: String? = null,
     val succeeds: String? = null,
+    val version: Int = 0,
     val rules: List<ImportRuleRequest> = emptyList()
 )

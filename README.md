@@ -19,8 +19,13 @@ traceable across all rounds.
   the same pack id creates a new version with a content hash.
 - **Half-open date intervals** — `[effectiveFrom, effectiveTo)`; a missing end is open-ended.
 - **Precedence + broaden-not-narrow** — higher precedence wins; local packs may only broaden
-  eligibility, never overturn a national grant. Narrowing imports are rejected at import time
-  and protected again at decision time.
+  eligibility, never overturn a national grant. This is enforced three ways:
+  - **Import time** — a local income threshold below the national baseline is rejected; a local
+    `CRIMINAL_NOTICE` rule that drops any nationally covered disability kind or case type (e.g.
+    removing `VISION`) is rejected with a clear message.
+  - **Decision time** — any national grant always wins, even when local rules conclude ineligible
+    (e.g. APP-101's high income does not defeat criminal-notice coverage).
+  - **Property tests** — randomly generated dates/incomes verify the invariant exhaustively.
 - **Deterministic reason codes** — `CRIMINAL_NOTICE_COVERED`,
   `ECON_CHECK_WAIVED_NO_FIXED_INCOME`, `INCOME_WITHIN_THRESHOLD`, `INCOME_EXCEEDS_THRESHOLD`,
   `LOCAL_LOW_INCOME_CERTIFICATE`, `NO_ELIGIBILITY_RULE_MATCHED`.
@@ -28,6 +33,11 @@ traceable across all rounds.
   precedence, scope, referenced fact fields, parameter values, and a plain-English explanation.
 - **Immutable snapshots** — each decision is stored with a facts hash, a policy-version hash,
   the full trace, and the active policy versions. New imports never mutate old snapshots.
+- **Concurrent import safety** — importing a pack is serialized inside a transaction with
+  in-transaction version allocation and `SQLITE_BUSY` retries. Importing the same content is
+  idempotent; importing the *same version with different content* returns `409 Conflict`, and
+  only one content hash ever becomes the valid version. Duplicate rule ids or duplicate
+  low-income certificate rules within a pack are rejected.
 - **Input validation** — unknown disability kinds, unknown case types, malformed dates, and
   negative income return `400` validation errors rather than automatic ineligibility.
 - **Concurrency safe** — identical concurrent decisions resolve to one idempotent snapshot;
@@ -168,8 +178,15 @@ Lists all imported policy pack versions with their rules.
 ### `POST /api/v1/policies/import`
 
 Imports a new policy pack (or a new version of an existing id). Local packs whose income
-threshold is below the national baseline are rejected (`400`) because local policy may only
-broaden eligibility.
+threshold is below the national baseline, or whose `CRIMINAL_NOTICE` rule drops a nationally
+covered disability kind/case type, are rejected (`400`) because local policy may only broaden
+eligibility. Packs with duplicate rule ids or duplicate low-income certificate rules are also
+rejected.
+
+An optional `version` field may be supplied. When omitted, the next append-only version is
+assigned automatically. When supplied, that exact version number is used; if the version already
+exists with a different content hash the request fails with `409 Conflict` (a version is immutable
+once imported). Importing identical content is idempotent and returns the existing version.
 
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/policies/import \
@@ -188,8 +205,11 @@ curl -s -X POST http://localhost:8080/api/v1/policies/import \
 
 ### Error codes
 
-- `400` — validation failure (unknown enum, malformed date, negative income, narrowing import)
+- `400` — validation failure (unknown enum, malformed date, negative income, narrowing import,
+  duplicate rule/certificate)
 - `404` — snapshot not found
+- `409` — policy version conflict: the requested version already exists with a different content
+  hash (or lost a concurrent import race); only one content hash may become the valid version
 - `422` — no applicable national policy is active at the decision date (policy gap)
 
 ## Policy precedence and decision logic
@@ -243,22 +263,32 @@ curl -s -X POST http://localhost:8080/api/v1/policies/import \
 ./gradlew test
 ```
 
-The suite contains 45 test classes/methods, including:
+The suite contains 71 tests across 9 test classes, including:
 
 - Review-fixture tests for APP-101/102/103 and trace traceability.
 - Validation tests for unknown enums, malformed dates, negative income, unknown certificates.
 - Date-boundary tests for half-open intervals (inclusive start, exclusive end), policy gaps,
   and overlapping packs.
+- Dedicated `2026-08-31` / `2026-09-01` boundary tests for the LOC-RIVER-2026-02 threshold
+  (280000 → 320000) and the `LOW_INCOME_A` certificate path activating on the cutoff.
+- **Import conflict tests** — sequential and concurrent imports of the same explicit version with
+  different content leave exactly one valid content hash (`409` for losers); identical-content
+  concurrent imports collapse to one idempotent version; auto-versioned concurrent imports get
+  distinct append-only versions; duplicate rule ids and duplicate certificates are rejected.
+- **Narrowing-clause tests** — a local `CRIMINAL_NOTICE` rule effective the same day as the national
+  pack that drops `VISION` is rejected at import; a broadening local rule that adds `MOBILITY` is
+  accepted while national `VISION` coverage is preserved; national grants can never be overturned by
+  local income ineligibility.
 - **Property tests** that exhaustively verify half-open interval membership across thousands of
-  random dates, the "local can only broaden, never narrow" invariant across random incomes and
-  dates, the inviolability of national criminal-notice eligibility, and rejection of narrowing
-  imports.
+  random dates, the "local can only broaden, never narrow" invariant (thresholds and criminal-notice
+  coverage) across random incomes and dates, the inviolability of national criminal-notice
+  eligibility, monotonic thresholds across the v1→v2 boundary, and rejection of narrowing imports.
 - Snapshot immutability tests: importing new policies does not alter old snapshots; historical
   replay with changed policy creates a new snapshot while the old one remains intact.
 - Concurrency tests: 16 identical parallel decisions collapse to one idempotent snapshot;
   parallel decisions with different dates produce independent snapshots.
 - HTTP API tests covering health, decisions, validation, policy gaps, snapshot retrieval,
-  listing, and policy import.
+  listing, policy import, `409` version conflict, and `400` narrowing/duplicate rejection.
 
 ## Known limitations
 
