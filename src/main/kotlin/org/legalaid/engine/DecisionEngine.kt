@@ -37,9 +37,16 @@ class DecisionEngine(private val policyRepo: PolicyRepository) {
     }
 
     fun decide(facts: ApplicantFacts, decisionDate: String): DecisionOutcome {
-        val date = LocalDate.parse(decisionDate)
-
         val activePacks = policyRepo.activePacksAt(decisionDate, facts.jurisdiction)
+        return decideWithPacks(facts, decisionDate, activePacks)
+    }
+
+    fun decideWithPacks(
+        facts: ApplicantFacts,
+        decisionDate: String,
+        activePacks: List<PolicyPack>
+    ): DecisionOutcome {
+        val date = LocalDate.parse(decisionDate)
 
         val nationalPacks = activePacks.filter { it.scope == PolicyScope.NATIONAL }
         if (nationalPacks.none { coversDate(it, date) }) {

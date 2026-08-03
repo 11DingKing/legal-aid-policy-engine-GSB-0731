@@ -33,6 +33,11 @@ traceable across all rounds.
   precedence, scope, referenced fact fields, parameter values, and a plain-English explanation.
 - **Immutable snapshots** — each decision is stored with a facts hash, a policy-version hash,
   the full trace, and the active policy versions. New imports never mutate old snapshots.
+- **Review API (fact correction + policy backfill)** — reviews reference an original snapshot
+  without rewriting it. A review may apply corrected facts and/or a pinned policy snapshot
+  (e.g. a backfilled local version). The result includes field-level diffs, hit/failed reason
+  codes, a replayable reason chain, and distinct fact/policy version hashes so concurrent
+  fact-correction and policy-backfill reviews produce coexisting conclusions without merging.
 - **Concurrent import safety** — importing a pack is serialized inside a transaction with
   in-transaction version allocation and `SQLITE_BUSY` retries. Importing the same content is
   idempotent; importing the *same version with different content* returns `409 Conflict`, and
@@ -64,11 +69,14 @@ src/main/kotlin/org/legalaid/
   policy/                     Policy import, repository, seed packs
   engine/                     DecisionEngine, RuleEvaluator, DecisionService
   snapshot/SnapshotStore.kt   Immutable snapshot persistence
+  review/                     ReviewService, ReviewStore, review models (fact correction, policy backfill)
   api/                        Ktor routes and DTOs
 src/test/kotlin/org/legalaid/
-  engine/                     Review-fixture and boundary tests
-  properties/                 Property tests (intervals, broaden-not-narrow)
+  engine/                     Review-fixture, boundary, and round-2 tests
+  properties/                 Property tests (intervals, broaden-not-narrow combinations)
   snapshot/                   Immutability, replay, and concurrency tests
+  review/                     Review service, concurrent fact/policy coexistence, hash and ordering tests
+  policy/                     Import conflict and narrowing-clause tests
   api/                        HTTP integration tests
 ```
 
@@ -109,6 +117,13 @@ re-seeds everything.
   facts_json, result, reason_code, policy_versions_json, trace_json, created_at)` — immutable
   decisions. A unique constraint on `(application_id, decision_date, facts_hash, policy_hash)`
   makes identical concurrent decisions idempotent.
+- `review(review_id, original_snapshot_id, application_id, original_decision_date, review_date,
+  fact_version_hash, policy_version_hash, fact_corrected, policy_backfilled, corrected_facts_json,
+  original_result, original_reason_code, review_result, review_reason_code, field_diffs_json,
+  reason_code_changes_json, review_trace_json, review_policy_versions_json, created_at)` — immutable
+  review records referencing an original snapshot (never rewritten). The unique constraint on
+  `(original_snapshot_id, review_date, fact_version_hash, policy_version_hash)` ensures fact-only
+  and policy-only reviews of the same original produce distinct, coexisting records.
 - `schema_version(version, description, applied_at)` — migration ledger.
 
 ## API
@@ -203,11 +218,59 @@ curl -s -X POST http://localhost:8080/api/v1/policies/import \
   }'
 ```
 
+### `POST /api/v1/reviews`
+
+Creates an immutable review of an existing decision. The review references the original snapshot
+(which is never modified) and may apply corrected facts and/or a pinned policy snapshot. The
+response contains field-level diffs, hit/failed reason codes, and a replayable reason chain.
+
+Request fields:
+
+| Field                  | Type                         | Notes                                                       |
+|------------------------|------------------------------|-------------------------------------------------------------|
+| `originalSnapshotId`   | string                       | required; the Round 1 snapshot being reviewed               |
+| `reviewDate`           | string                       | ISO date to re-evaluate on (may differ from original)       |
+| `correctedFacts`       | object                       | optional; corrected applicant facts (fact correction)       |
+| `pinnedPolicyVersions` | list of `{policyPackId, version}` | optional; exact policy versions to evaluate against (policy backfill). If omitted, all policies active at `reviewDate` are used. |
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/reviews \
+  -H "Content-Type: application/json" \
+  -d '{
+    "originalSnapshotId":"SNAP-4015191D",
+    "reviewDate":"2026-08-31",
+    "correctedFacts":{
+      "applicationId":"APP-103","jurisdiction":"RIVER_CITY",
+      "disabilityKind":"MOBILITY","hasDisability":true,"fixedIncome":true,
+      "monthlyIncomeFen":250000,"caseType":"CIVIL"
+    }
+  }'
+```
+
+The response includes:
+- `fieldDiffs` — every fact field with `before`, `after`, and `changed`
+- `reasonCodeChanges` — each reason code with `inOriginal`, `inReview`, and `change`
+  (`HIT`, `FAILED`, `NEWLY_GRANTED`, `NEWLY_DENIED`, `UNCHANGED_GRANTED`, `UNCHANGED_DENIED`)
+- `replayChain` — ordered steps with rule id, policy pack id/version, precedence, conclusion, and explanation
+- `factVersionHash` / `policyVersionHash` — bind the review to exact fact and policy versions
+- `factCorrected` / `policyBackfilled` — flags indicating which kind of change was applied
+
+Concurrent reviews of the same original with different fact/policy versions produce distinct
+coexisting review records (different hashes → different `reviewId`); neither modifies the original.
+
+### `GET /api/v1/reviews/{reviewId}`
+
+Returns a persisted review verbatim.
+
+### `GET /api/v1/applications/{applicationId}/reviews`
+
+Lists all reviews for an application, newest first.
+
 ### Error codes
 
 - `400` — validation failure (unknown enum, malformed date, negative income, narrowing import,
   duplicate rule/certificate)
-- `404` — snapshot not found
+- `404` — snapshot or review not found
 - `409` — policy version conflict: the requested version already exists with a different content
   hash (or lost a concurrent import race); only one content hash may become the valid version
 - `422` — no applicable national policy is active at the decision date (policy gap)
@@ -263,7 +326,7 @@ curl -s -X POST http://localhost:8080/api/v1/policies/import \
 ./gradlew test
 ```
 
-The suite contains 71 tests across 9 test classes, including:
+The suite contains 85 tests across 10 test classes, including:
 
 - Review-fixture tests for APP-101/102/103 and trace traceability.
 - Validation tests for unknown enums, malformed dates, negative income, unknown certificates.
@@ -279,6 +342,11 @@ The suite contains 71 tests across 9 test classes, including:
   pack that drops `VISION` is rejected at import; a broadening local rule that adds `MOBILITY` is
   accepted while national `VISION` coverage is preserved; national grants can never be overturned by
   local income ineligibility.
+- **Review tests** — fact correction produces field-level diffs and reason code changes (HIT/FAILED/
+  NEWLY_GRANTED); policy backfill uses new policies without changing facts; two concurrent reviews of
+  APP-103 (one fact-only, one policy-only) produce distinct coexisting records without merging and
+  without rewriting the original; historical date replay; deterministic fact/policy hashes;
+  deterministic trace ordering; idempotent reviews.
 - **Property tests** that exhaustively verify half-open interval membership across thousands of
   random dates, the "local can only broaden, never narrow" invariant (thresholds and criminal-notice
   coverage) across random incomes and dates, the inviolability of national criminal-notice
@@ -288,7 +356,8 @@ The suite contains 71 tests across 9 test classes, including:
 - Concurrency tests: 16 identical parallel decisions collapse to one idempotent snapshot;
   parallel decisions with different dates produce independent snapshots.
 - HTTP API tests covering health, decisions, validation, policy gaps, snapshot retrieval,
-  listing, policy import, `409` version conflict, and `400` narrowing/duplicate rejection.
+  listing, policy import, `409` version conflict, `400` narrowing/duplicate rejection, and
+  review fact correction / `404` handling.
 
 ## Known limitations
 

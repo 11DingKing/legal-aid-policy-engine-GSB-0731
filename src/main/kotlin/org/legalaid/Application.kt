@@ -8,12 +8,15 @@ import org.legalaid.api.configureStatusPages
 import org.legalaid.api.decisionRoutes
 import org.legalaid.api.healthRoutes
 import org.legalaid.api.policyRoutes
+import org.legalaid.api.reviewRoutes
 import org.legalaid.config.AppConfig
 import org.legalaid.db.Database
 import org.legalaid.engine.DecisionEngine
 import org.legalaid.engine.DecisionService
 import org.legalaid.policy.PolicyRepository
 import org.legalaid.policy.Seed
+import org.legalaid.review.ReviewService
+import org.legalaid.review.ReviewStore
 import org.legalaid.snapshot.SnapshotStore
 import org.slf4j.LoggerFactory
 import java.io.File
@@ -35,6 +38,8 @@ fun main() {
     val engine = DecisionEngine(policyRepo)
     val snapshots = SnapshotStore(db)
     val service = DecisionService(engine, snapshots)
+    val reviewStore = ReviewStore(db)
+    val reviewService = ReviewService(engine, snapshots, reviewStore, policyRepo)
 
     embeddedServer(Netty, port = config.port, host = config.host) {
         configureSerialization()
@@ -43,6 +48,7 @@ fun main() {
             healthRoutes(db, policyRepo)
             decisionRoutes(service, snapshots)
             policyRoutes(policyRepo)
+            reviewRoutes(reviewService, reviewStore)
         }
     }.start(wait = true)
 }

@@ -38,6 +38,7 @@ class ApiTest {
             healthRoutes(env.db, env.policyRepo)
             decisionRoutes(env.service, env.snapshots)
             policyRoutes(env.policyRepo)
+            reviewRoutes(env.reviewService, env.reviewStore)
         }
     }
 
@@ -360,5 +361,61 @@ class ApiTest {
         }
         assertEquals(HttpStatusCode.BadRequest, resp.status)
         assertTrue(resp.bodyAsText().contains("VISION", ignoreCase = true))
+    }
+
+    @Test
+    fun `review endpoint returns fact correction with field diffs`() = testApplication {
+        application { testModule() }
+        val create = client.post("/api/v1/decisions") {
+            contentType(ContentType.Application.Json)
+            setBody(
+                """
+                {
+                  "applicationId":"APP-REV","jurisdiction":"RIVER_CITY","decisionDate":"2026-08-31",
+                  "disabilityKind":"MOBILITY","hasDisability":true,"fixedIncome":true,
+                  "monthlyIncomeFen":300000,"caseType":"CIVIL"
+                }
+                """.trimIndent()
+            )
+        }
+        val snapshot = kotlinx.serialization.json.Json.decodeFromString<
+            org.legalaid.domain.DecisionSnapshot>(create.bodyAsText())
+
+        val review = client.post("/api/v1/reviews") {
+            contentType(ContentType.Application.Json)
+            setBody(
+                """
+                {
+                  "originalSnapshotId":"${snapshot.snapshotId}",
+                  "reviewDate":"2026-08-31",
+                  "correctedFacts":{
+                    "applicationId":"APP-REV","jurisdiction":"RIVER_CITY",
+                    "disabilityKind":"MOBILITY","hasDisability":true,"fixedIncome":true,
+                    "monthlyIncomeFen":250000,"caseType":"CIVIL"
+                  }
+                }
+                """.trimIndent()
+            )
+        }
+        assertEquals(HttpStatusCode.OK, review.status)
+        val body = review.bodyAsText()
+        assertTrue(body.contains("\"reviewResult\":\"ELIGIBLE\""))
+        assertTrue(body.contains("INCOME_WITHIN_THRESHOLD"))
+        assertTrue(body.contains("\"factCorrected\":true"))
+        assertTrue(body.contains("monthlyIncomeFen"))
+        assertTrue(body.contains("300000"))
+        assertTrue(body.contains("250000"))
+    }
+
+    @Test
+    fun `review endpoint returns 404 for nonexistent original snapshot`() = testApplication {
+        application { testModule() }
+        val resp = client.post("/api/v1/reviews") {
+            contentType(ContentType.Application.Json)
+            setBody(
+                """{"originalSnapshotId":"SNAP-NOPE","reviewDate":"2026-08-31"}"""
+            )
+        }
+        assertEquals(HttpStatusCode.NotFound, resp.status)
     }
 }

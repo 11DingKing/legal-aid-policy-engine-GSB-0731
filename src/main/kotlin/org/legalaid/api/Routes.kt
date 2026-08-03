@@ -15,6 +15,8 @@ import org.legalaid.engine.NoApplicablePolicyException
 import org.legalaid.policy.PolicyConflictException
 import org.legalaid.policy.PolicyImportException
 import org.legalaid.policy.PolicyRepository
+import org.legalaid.review.OriginalSnapshotNotFoundException
+import org.legalaid.review.ReviewService
 import org.legalaid.snapshot.SnapshotStore
 import org.legalaid.validation.ValidationException
 
@@ -51,6 +53,12 @@ fun Application.configureStatusPages() {
         exception<PolicyConflictException> { call, cause ->
             call.respond(
                 HttpStatusCode.Conflict,
+                ErrorResponse(cause.message!!)
+            )
+        }
+        exception<OriginalSnapshotNotFoundException> { call, cause ->
+            call.respond(
+                HttpStatusCode.NotFound,
                 ErrorResponse(cause.message!!)
             )
         }
@@ -180,4 +188,24 @@ private fun ImportPolicyRequest.toDomain(): PolicyPack {
         importedAt = "",
         contentHash = ""
     )
+}
+
+fun Route.reviewRoutes(reviewService: ReviewService, reviewStore: org.legalaid.review.ReviewStore) {
+    route("/api/v1/reviews") {
+        post {
+            val req = call.receive<ReviewRequest>()
+            val result = reviewService.review(req)
+            call.respond(HttpStatusCode.OK, result)
+        }
+        get("/{reviewId}") {
+            val id = call.parameters["reviewId"]!!
+            val result = reviewStore.getById(id)
+                ?: return@get call.respond(HttpStatusCode.NotFound, ErrorResponse("Review not found: $id"))
+            call.respond(result)
+        }
+    }
+    get("/api/v1/applications/{applicationId}/reviews") {
+        val appId = call.parameters["applicationId"]!!
+        call.respond(reviewStore.listByApplication(appId))
+    }
 }

@@ -457,6 +457,72 @@ class PolicyRepository(private val db: Database) {
         }
     }
 
+    fun loadPackVersions(pins: List<org.legalaid.domain.PolicyVersionPin>): List<PolicyPack> {
+        return db.query { conn ->
+            pins.mapNotNull { pin ->
+                data class PackHeader(
+                    val id: String, val version: Int, val scope: PolicyScope,
+                    val jurisdiction: String?, val precedence: Int,
+                    val effectiveFrom: String, val effectiveTo: String?,
+                    val succeeds: String?, val importedAt: String, val contentHash: String
+                )
+                val header = conn.prepareStatement(
+                    """SELECT id, version, scope, jurisdiction, precedence, effective_from, effective_to, succeeds, imported_at, content_hash
+                       FROM policy_pack WHERE id = ? AND version = ?"""
+                ).use { ps ->
+                    ps.setString(1, pin.policyPackId)
+                    ps.setInt(2, pin.version)
+                    ps.executeQuery().use { rs ->
+                        if (!rs.next()) return@mapNotNull null
+                        PackHeader(
+                            id = rs.getString("id"),
+                            version = rs.getInt("version"),
+                            scope = PolicyScope.valueOf(rs.getString("scope")),
+                            jurisdiction = rs.getString("jurisdiction"),
+                            precedence = rs.getInt("precedence"),
+                            effectiveFrom = rs.getString("effective_from"),
+                            effectiveTo = rs.getString("effective_to"),
+                            succeeds = rs.getString("succeeds"),
+                            importedAt = rs.getString("imported_at"),
+                            contentHash = rs.getString("content_hash")
+                        )
+                    }
+                }
+
+                val rules = conn.prepareStatement(
+                    "SELECT id, rule_type, parameters_json FROM rule WHERE policy_pack_id = ? AND policy_pack_version = ?"
+                ).use { rps ->
+                    rps.setString(1, pin.policyPackId)
+                    rps.setInt(2, pin.version)
+                    rps.executeQuery().use { rrs ->
+                        val list = mutableListOf<RuleDef>()
+                        while (rrs.next()) {
+                            list += RuleDef(
+                                id = rrs.getString("id"),
+                                ruleType = RuleType.valueOf(rrs.getString("rule_type")),
+                                parameters = json.decodeFromString<RuleParameters>(rrs.getString("parameters_json"))
+                            )
+                        }
+                        list
+                    }
+                }
+                PolicyPack(
+                    id = header.id,
+                    version = header.version,
+                    scope = header.scope,
+                    jurisdiction = header.jurisdiction,
+                    precedence = header.precedence,
+                    effectiveFrom = header.effectiveFrom,
+                    effectiveTo = header.effectiveTo,
+                    succeeds = header.succeeds,
+                    rules = rules,
+                    importedAt = header.importedAt,
+                    contentHash = header.contentHash
+                )
+            }
+        }
+    }
+
     private fun computeContentHash(pack: PolicyPack): String {
         val canonical = buildString {
             append(pack.id).append('|')
